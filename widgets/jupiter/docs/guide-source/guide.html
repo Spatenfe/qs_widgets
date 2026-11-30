@@ -1,0 +1,64 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: #121318; }
+  body { width: 1800px; height: 760px; position: relative; font-family: "Rubik", "Inter", "Noto Sans", sans-serif; color: #e8e8e8; overflow: hidden; }
+  #shot { position: absolute; left: 420px; top: 110px; width: 1056px; }
+  .label { position: absolute; font-size: 21px; line-height: 1.25; }
+  .label small { display: block; font-size: 16px; color: #a3a3a8; margin-top: 3px; }
+  .l { text-align: right; width: 360px; left: 40px; }
+  .r { text-align: left; width: 290px; left: 1500px; }
+  svg { position: absolute; left: 0; top: 0; }
+  #title { position: absolute; left: 40px; bottom: 30px; font-size: 26px; color: #d8d8d8; }
+</style></head>
+<body>
+<img id="shot" src="shot.png">
+<svg id="lines" width="1800" height="760">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+    <path d="M0,0 L10,5 L0,10 z" fill="#ffb300"/></marker></defs>
+</svg>
+<div id="title">JUPITER Booster status widget: how to read it</div>
+<script>
+const S = 1.6, OX = 420, OY = 110;
+const P = (x, y) => [OX + x * S, OY + y * S];   // screenshot px -> page px
+// [html, css class, {left, top} overrides, arrow start (page px), arrow end (screenshot px)]
+const notes = [
+  ["Ring: share of Booster nodes online (busy or free)<small>green &gt; 90 %, amber &gt; 40 %, else red</small>",
+     "", { left: 300, top: 16 }, [640, 72], [312, 8]],
+  ["Free Booster nodes right now<small>only while an ssh jupiter session is open</small>",
+     "", { left: 1010, top: 16 }, [1070, 72], [334, 9]],
+  ["Overall status<small>red = maintenance or outage<br>amber = maintenance within 48 h<br>green = all good</small>",
+     "l", { top: 150 }, [410, 163], [256, 64]],
+  ["Node usage bar<small>blue = busy, green = free, red = down</small>",
+     "l", { top: 330 }, [410, 343], [177, 157]],
+  ["Maintenance timeline<small>now to +2 weeks · red = now,<br>amber = planned, tick = 1 week</small>",
+     "l", { top: 405 }, [410, 418], [199, 175]],
+  ["Your jobs: running / queued",
+     "l", { top: 525 }, [410, 538], [186, 226]],
+  ["Your jobs that ended in the last 12 h<small>completed / failed / cancelled</small>",
+     "", { left: 760, top: 612 }, [830, 606], [300, 227]],
+  ["Login nodes<small>green = all reachable, amber = some,<br>red = none</small>",
+     "r", { top: 150 }, [1490, 163], [480, 72]],
+  ["Booster health<small>on the JSC status page</small>",
+     "r", { top: 262 }, [1490, 275], [481, 109]],
+  ["Free / total nodes",
+     "r", { top: 330 }, [1490, 343], [479, 137]],
+  ["Minutes since the last update<small>click the bar icon to refresh</small>",
+     "r", { top: 525 }, [1490, 538], [480, 218]],
+];
+const svg = document.getElementById("lines");
+for (const [html, cls, pos, [x1, y1], target] of notes) {
+  const d = document.createElement("div");
+  d.className = "label " + cls;
+  d.innerHTML = html;
+  if (pos.left !== undefined) d.style.left = pos.left + "px";
+  d.style.top = pos.top + "px";
+  document.body.appendChild(d);
+  const [x2, y2] = P(...target);
+  const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  for (const [k, v] of Object.entries({ x1, y1, x2, y2, stroke: "#ffb300", "stroke-width": 2.4, "marker-end": "url(#a)" }))
+    l.setAttribute(k, v);
+  svg.appendChild(l);
+}
+</script>
+</body></html>
