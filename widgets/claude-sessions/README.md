@@ -1,22 +1,28 @@
-# Claude Code session light
+# Claude Code session lights
 
-A small light in the bar for your running Claude Code sessions:
+One light per running Claude Code session in the bar, so you see at a glance which ones need you.
 
-| Colour | Meaning |
+| Light | Meaning |
 |---|---|
-| accent colour, slow breathing | working |
-| amber, fast pulse | waiting for your approval |
-| green | finished, waiting for your next prompt |
+| amber with a ripple | **needs you**: waiting for your approval |
+| green | **done**: finished, waiting for your next prompt |
+| accent colour, small and breathing | **working** |
 
-With more than one session the count is shown next to the light, and the most urgent state wins
-(waiting > done > working). Hover lists every session with its directory; **click jumps to the
-window of the most urgent session**. The light hides itself when no session is running.
+Lights are sorted most urgent first (needs you → done → working; within a state, longest waiting
+first). Up to six are shown, then `+n`. The widget hides itself when no session is running.
+
+**Click** jumps to the window of the most urgent session.
+
+**Popup:** counts per state in the header, then one row per session: the project folder name,
+its parent path, the state, and **how long it has been in that state** (`waiting 3m`). The most
+urgent session is highlighted, and the footer says where a click will take you.
 
 ## How it works
 Claude Code [hooks](https://docs.claude.com/en/docs/claude-code/hooks) call `status-light.sh`,
-which writes one small JSON file per session to `$XDG_RUNTIME_DIR/claude-status/`
-(state, directory, claude PID, Hyprland window address). The Quickshell service reads that
-folder once a second and drops sessions whose process has exited.
+which writes one small JSON file per session to `$XDG_RUNTIME_DIR/claude-status/`:
+state, directory, claude PID, Hyprland window address, and `since` (when it entered this state;
+it is kept while the state doesn't change). The Quickshell service reads that folder once a
+second and drops sessions whose process has exited.
 
 | Hook | State |
 |---|---|
@@ -58,3 +64,6 @@ BarGroup {
 }
 ```
 Pairs well with [claude-usage](../claude-usage) in the same `BarGroup`.
+
+## Settings
+In `bar/ClaudeSessionLight.qml`: `maxLights` (6) and the three state colours.

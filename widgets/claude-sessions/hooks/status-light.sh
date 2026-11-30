@@ -17,8 +17,13 @@ if [ "$state" = "waiting" ] && [ "$(jq -r '.notification_type // empty' <<<"$inp
 fi
 
 # Find the claude process and the Hyprland window it lives in (only once per session)
+now=$(date +%s)
+since=$now  # when the session entered its current state (kept while the state doesn't change)
 if [ -f "$file" ]; then
     pid=$(jq -r '.pid' "$file"); window=$(jq -r '.window' "$file")
+    if [ "$(jq -r '.state' "$file")" = "$state" ]; then
+        since=$(jq -r '.since // .time // empty' "$file"); [ -n "$since" ] || since=$now
+    fi
 else
     pid=""; window=""
     clients=$(hyprctl clients -j 2>/dev/null | jq -r '.[] | "\(.pid) \(.address)"')
@@ -35,5 +40,5 @@ fi
 
 cwd=$(jq -r '.cwd // empty' <<<"$input")
 jq -n --arg state "$state" --arg cwd "$cwd" --arg window "$window" --argjson pid "$pid" \
-    --argjson time "$(date +%s)" \
-    '{state:$state, cwd:$cwd, window:$window, pid:$pid, time:$time}' > "$file.tmp" && mv "$file.tmp" "$file"
+    --argjson time "$now" --argjson since "$since" \
+    '{state:$state, cwd:$cwd, window:$window, pid:$pid, time:$time, since:$since}' > "$file.tmp" && mv "$file.tmp" "$file"

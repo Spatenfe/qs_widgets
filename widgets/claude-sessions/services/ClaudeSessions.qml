@@ -19,6 +19,31 @@ Singleton {
     readonly property int doneCount: sessions.filter(s => s.state === "done").length
     // Most urgent state across all sessions: waiting > done > working
     readonly property string state: waitingCount > 0 ? "waiting" : doneCount > 0 ? "done" : workingCount > 0 ? "working" : "none"
+    // Most urgent first; within a state, the one that has been waiting longest first
+    readonly property list<var> sortedSessions: {
+        const order = ["waiting", "done", "working"];
+        return [...sessions].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || since(a) - since(b));
+    }
+    readonly property var mostUrgent: sortedSessions.length > 0 ? sortedSessions[0] : null
+    property real now: Date.now()
+
+    // When the session entered its current state (s); older hook versions only wrote `time`
+    function since(session) {
+        return session?.since ?? session?.time ?? 0;
+    }
+
+    function formatAgo(session) {
+        const s = Math.max(0, Math.round(now / 1000 - since(session)));
+        if (s < 60) return `${s}s`;
+        const m = Math.floor(s / 60);
+        if (m < 60) return `${m}m`;
+        return `${Math.floor(m / 60)}h ${m % 60}m`;
+    }
+
+    function projectName(session) {
+        const parts = (session?.cwd ?? "").split("/").filter(p => p);
+        return parts.length > 0 ? parts[parts.length - 1] : "~";
+    }
 
     function focusSession(session) {
         if (session?.window)
@@ -26,9 +51,7 @@ Singleton {
     }
 
     function focusMostUrgent() {
-        const order = ["waiting", "done", "working"];
-        const sorted = [...sessions].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || b.time - a.time);
-        if (sorted.length > 0) focusSession(sorted[0]);
+        focusSession(mostUrgent);
     }
 
     Process {
@@ -58,6 +81,9 @@ Singleton {
         repeat: true
         interval: 1000
         triggeredOnStart: true
-        onTriggered: if (!reader.running) reader.running = true
+        onTriggered: {
+            root.now = Date.now();
+            if (!reader.running) reader.running = true;
+        }
     }
 }
