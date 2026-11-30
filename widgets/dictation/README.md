@@ -3,6 +3,10 @@
 Push-to-talk dictation into any text field with Whisper running locally, plus a spoken Claude
 assistant, on Hyprland. The bar pill shows the live transcript while you talk.
 
+![Demo](docs/demo.gif)
+
+*Demo: the pill's states played back (no microphone in a screen recording): live transcript while dictating, then a question to Claude and the spoken answer, shown a page at a time.*
+
 ## Keys
 | Keys | What |
 |---|---|
@@ -14,6 +18,10 @@ assistant, on Hyprland. The bar pill shows the live transcript while you talk.
 
 Dictation commands: "… enter" (presses Return, also up to 2 s later), "go to the start / end".
 
+Right-clicking the pill opens this cheat sheet:
+
+![Cheat sheet](docs/cheat-sheet.png)
+
 > Ctrl+D is normally EOF/logout in terminals; this binding shadows it. The keybinds are only
 > active once the setup has run, so other machines keep the normal Ctrl+D.
 
@@ -23,6 +31,9 @@ Dictation commands: "… enter" (presses Return, also up to 2 s later), "go to t
 | green, live text | dictating |
 | orange: listening → thinking → speaking | ask mode, answer shown as text |
 | red note while idle | the assistant's CLI is logged out; click to open a terminal and log in |
+
+While active the pill keeps one width (up to 420 px, less if the bar is short of space) instead of
+growing word by word; long answers are shown a page at a time, in step with the voice.
 
 ## The assistant
 Claude can look at the screen and draw on it (circles, arrows, boxes), rewrite selected text or the
@@ -62,12 +73,32 @@ All `hypr/` files go to `~/.config/hypr/custom/`.
 Then:
 1. append `snippets/keybinds.lua`, `snippets/execs.lua` and `snippets/rules.lua` to the files of the
    same name in `~/.config/hypr/custom/`, and reload Hyprland (it autostarts the daemon and overlay)
-2. add the pill to `modules/ii/bar/BarContent.qml`:
+2. add the pill to `modules/ii/bar/BarContent.qml`. It needs a row that knows how much space is
+   free, or it slides under the indicators on the right on narrow screens. For example, right of
+   the workspaces:
    ```qml
-   DictationButton {
-       Layout.alignment: Qt.AlignVCenter
+   RowLayout {
+       id: rightCenterRow
+       anchors {
+           top: parent.top
+           bottom: parent.bottom
+           left: middleCenterGroup.right
+           leftMargin: 4
+       }
+       // stop before the right-hand indicators (their implicitWidth, to avoid a binding loop)
+       width: Math.max(0, root.width - rightSectionRowLayout.implicitWidth - x - 12)
+       spacing: 4
+
+       DictationButton {
+           Layout.alignment: Qt.AlignVCenter
+           Layout.fillWidth: true
+           Layout.minimumWidth: 40
+           Layout.maximumWidth: implicitWidth
+       }
+       Item { Layout.fillWidth: true }
    }
    ```
+   and anchor the right-hand area's `left` to `rightCenterRow.right`.
 
 Runtime state is in `$XDG_RUNTIME_DIR/dictate.*`, the log in `$XDG_RUNTIME_DIR/dictate.log`.
 

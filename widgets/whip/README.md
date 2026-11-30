@@ -3,6 +3,10 @@
 A whip crack on every fast **double click**, anywhere on the screen, and a bigger slap on a
 **triple click**. The bar button switches it on and off.
 
+![Demo](docs/demo.gif)
+
+*Demo: toggle on, two double clicks, a triple click, toggle off. The GIF has no sound, so you'll have to imagine the cracks.*
+
 - Clicks less than 250 ms apart form a chain: the 2nd click plays a random crack (never the same
   one twice in a row), the 3rd plays the big slap.
 - With the [dictation](../dictation) overlay running, a lash is drawn at the cursor.

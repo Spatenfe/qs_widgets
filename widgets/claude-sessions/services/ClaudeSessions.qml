@@ -41,8 +41,10 @@ Singleton {
     }
 
     function projectName(session) {
-        const parts = (session?.cwd ?? "").split("/").filter(p => p);
-        return parts.length > 0 ? parts[parts.length - 1] : "~";
+        const cwd = (session?.cwd ?? "").replace(/\/+$/, "");
+        if (cwd === "" || cwd === Quickshell.env("HOME")) return "~";
+        const parts = cwd.split("/").filter(p => p);
+        return parts.length > 0 ? parts[parts.length - 1] : "/";
     }
 
     function focusSession(session) {

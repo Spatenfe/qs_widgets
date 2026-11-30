@@ -195,7 +195,9 @@ BarGroup {
                 property int pageStart: 0  // where they start in `shown`
                 visible: (root.active || root.auth !== "") && shown !== ""
                 clip: true
-                implicitWidth: Math.ceil(fullMetrics.advanceWidth) + 1  // the whole text, so pages don't resize the pill
+                // While dictating / answering the pill takes its full width right away, so it doesn't
+                // grow word by word; otherwise (logged-out note) it fits the text.
+                implicitWidth: root.active ? Layout.maximumWidth : Math.ceil(fullMetrics.advanceWidth) + 1
                 implicitHeight: previewText.implicitHeight
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0

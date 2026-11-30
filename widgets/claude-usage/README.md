@@ -2,6 +2,8 @@
 
 How much of your Claude plan is left, at a glance, and whether you're on pace to run out before it resets.
 
+![Demo](docs/demo.gif)
+
 **Bar:** a ring for the **5-hour session** allowance left, the session % next to it, and a thin
 line underneath for the **weekly** allowance left. Ring and line go green → amber (≤ 25 %) →
 red (≤ 10 %). Dimmed while the data is stale. Click to refresh.

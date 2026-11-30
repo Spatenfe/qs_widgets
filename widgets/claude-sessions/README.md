@@ -2,6 +2,10 @@
 
 One light per running Claude Code session in the bar, so you see at a glance which ones need you.
 
+![Demo](docs/demo.gif)
+
+*Demo: one real session plus three demo sessions, added one by one to show the three states.*
+
 | Light | Meaning |
 |---|---|
 | amber with a ripple | **needs you**: waiting for your approval |

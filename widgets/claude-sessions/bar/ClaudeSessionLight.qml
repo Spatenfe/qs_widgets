@@ -196,7 +196,8 @@ MouseArea {
                             }
                             StyledText {
                                 Layout.fillWidth: true
-                                text: row.modelData.cwd.replace(/^\/home\/[^/]+/, "~").replace(/\/[^/]*$/, "") || "/"
+                                text: ClaudeSessions.projectName(row.modelData) === "~" ? Translation.tr("home folder")
+                                    : row.modelData.cwd.replace(/^\/home\/[^/]+/, "~").replace(/\/[^/]*$/, "") || "/"
                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                 elide: Text.ElideMiddle
                                 color: Appearance.colors.colSubtext

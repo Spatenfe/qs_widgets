@@ -3,6 +3,8 @@
 Status of the **JUPITER Booster** supercomputer at the Jülich Supercomputing Centre in the bar:
 maintenance state, free nodes and your own Slurm jobs.
 
+![Demo](docs/demo.gif)
+
 ![How to read the widget](docs/jupiter-widget-guide.png)
 
 - **Bar:** a ring for the share of Booster nodes online (green > 90 %, amber > 40 %, else red; without

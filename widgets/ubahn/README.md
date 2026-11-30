@@ -4,6 +4,8 @@ The next U-Bahn departures from your station in the bar, shown only when it's ti
 The bar shows the line badge and the minutes until the next train; hover for the next four with
 destination, delay and platform; click to refresh.
 
+![Demo](docs/demo.gif)
+
 Out of the box it shows the **U6 from Garching-Forschungszentrum** (TUM Garching campus). The
 widget only appears while **all** of these are true:
 
