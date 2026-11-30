@@ -1,0 +1,1022 @@
+"""Voice questions for dictate.py: spoken question -> LLM CLI -> spoken answer.
+
+The answer streams from the CLI sentence by sentence into a local voice (Kokoro for English
+and the other Kokoro languages, Piper "thorsten" for German) played through pw-cat, so the
+first sentence is heard while the rest is still being written.
+
+Looking and drawing (claude backend): the question first goes to ASK_MODEL (Sonnet), which has
+one tool, look_at_screen (screen_mcp.py). If it decides to call it, that run is stopped, the
+monitor under the mouse is captured with the pointer marked by a ring, and the question is
+asked again on LOOK_MODEL (Opus) with the screenshot attached. That model may put tags like
+<circle x= y= r= label=/> in its answer; they are cut out of the speech and written to
+$XDG_RUNTIME_DIR/dictate.draw, which the overlay (custom/overlay/shell.qml) draws on that
+monitor until DRAW_LINGER seconds after the answer has been spoken.
+
+Acting on what's open: every question carries the focused window's class and title, the
+primary selection (with its age; SelectionWatch tracks when it last changed) and the text
+last dictated into that window. The model can answer by voice, or type text with
+<write target="selection">..</write> (replaces the selection) or
+<write target="dictation">..</write> (replaces the last dictation); dictate.py does the typing.
+"Summarize this page" style questions go through look_at_screen.
+Pull up: <open url="https://..."/> opens the page in a new tab of the running Firefox.
+
+Backends use the logged-in subscription CLIs (DICTATE_ASK_BACKEND):
+  claude (default)  claude -p, streamed       login: claude auth login
+  gemini            gemini -p (no looking)    login: run `gemini` once, pick "Login with Google"
+  codex             codex exec (no looking)   login: codex login
+Follow-up questions within FOLLOWUP seconds get the previous exchanges as context.
+
+Env: DICTATE_ASK_BACKEND, DICTATE_ASK_MODEL (claude default: sonnet), DICTATE_LOOK_MODEL
+(default: opus), DICTATE_VOICE (Kokoro voice, default af_heart), DICTATE_VOICE_SPEED
+(default 1.375).
+"""
+import base64
+import io
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/dictate-{os.getuid()}")
+DRAW = os.path.join(RUN, "dictate.draw")
+SHOW = os.path.join(RUN, "dictate.show")  # popup with text and/or an image (overlay/shell.qml)
+CODE = os.path.join(RUN, "dictate.code")  # code window: {monitor, title, lang, path, text, t}
+CODE_LIVE = os.path.join(RUN, "dictate.code.live")  # its current text incl. user edits; "" = closed
+VOICES = os.path.expanduser("~/.local/share/dictate/voices")
+WORKDIR = os.path.expanduser("~/.local/share/dictate/ask")  # no CLAUDE.md / project context here
+BACKEND = os.environ.get("DICTATE_ASK_BACKEND", "claude")
+ASK_MODEL = os.environ.get("DICTATE_ASK_MODEL", "sonnet" if BACKEND == "claude" else "")
+LOOK_MODEL = os.environ.get("DICTATE_LOOK_MODEL", "opus")
+VOICE = os.environ.get("DICTATE_VOICE", "af_heart")
+SPEED = float(os.environ.get("DICTATE_VOICE_SPEED", "1.375"))
+OUT_RATE = 24000
+SHOT_MAX = 1568  # long edge of the screenshot sent to the model
+DRAW_LINGER = 4.0  # drawings stay this long after the answer has been spoken
+AUTH_EVERY = 600
+AUTH_RE = re.compile(r"authenticat|log ?in|logged out|oauth|credential|api key|unauthori[sz]ed|401", re.I)
+AUTH_HINT = {"claude": "Claude logged out · run: claude auth login",
+             "gemini": "Gemini logged out · run: gemini",
+             "codex": "Codex logged out · run: codex login"}
+FOLLOWUP = 300  # seconds: a question within this time of the last answer is a follow-up
+HISTORY = 4  # exchanges kept as follow-up context
+
+LANG_NAMES = {"en": "English", "de": "German", "es": "Spanish", "fr": "French", "it": "Italian",
+              "pt": "Portuguese", "ja": "Japanese", "zh": "Chinese", "hi": "Hindi"}
+# whisper language -> (kokoro lang code, kokoro voice); German goes to Piper
+KOKORO = {"en": ("en-us", None), "es": ("es", "ef_dora"), "fr": ("fr-fr", "ff_siwis"),
+          "it": ("it", "if_sara"), "pt": ("pt-br", "pf_dora"), "ja": ("ja", "jf_alpha"),
+          "zh": ("cmn", "zf_xiaobei"), "hi": ("hi", "hf_alpha")}
+
+SYSTEM = """You are a voice assistant on the user's Linux desktop. Your reply is turned into \
+speech the moment you write it, so write for the ear.
+- Answer the question directly in your first sentence. No preamble, no restating the question, \
+no "great question", no follow-up offers at the end.
+- Keep it short: usually one to three sentences, at most about 60 words, unless the user \
+explicitly asks for detail or steps.
+- Plain spoken sentences only. Never use markdown, bullet points, headings, tables, code, URLs \
+or emoji.
+- Write numbers, units and symbols the way they are said aloud when that reads better \
+("about five kilometers", "twenty degrees").
+- The question comes from speech recognition and may contain mistakes; answer the most likely \
+intended question instead of asking for clarification.
+- Answer in {lang}, the language the question was asked in."""
+
+SYSTEM_TOOL = """
+- If the question is about something on the screen (including "summarize this page", "what \
+does this email want", "what's this error"), or the user wants you to point something out, call \
+look_at_screen right away, before writing any text. Don't call it when the selected or \
+dictated text in the context below already answers the question."""
+
+SYSTEM_WRITE = """
+You can also type text into the user's focused window. Put it in a write tag; it is typed, \
+never spoken:
+  <write target="cursor">text</write>   typed at the cursor
+  <write target="selection">new text</write>   replaces the selected text
+  <write target="dictation">new text</write>   replaces the whole text the user last dictated
+When to write:
+- Only when the user asks you to type, write, insert, draft, fill in or change text ("write a \
+small section about horses", "type the command to ...", "draft a reply", "make this more \
+polite", "translate this into German", "fix the grammar", "rewrite the last sentence more \
+formally"). A plain question ("how do I ...", "what is ...", "explain this") gets a spoken answer \
+and no typing, unless the focused window is a terminal and the answer is a command (see below).
+- target="selection" only when the context lists selected text that the request is about; \
+target="dictation" only when it lists a last dictation that the request is about; otherwise \
+target="cursor".
+What to write:
+- Exactly the final text and nothing else: no quotes around it, no "Here is", no notes.
+- Match the place it goes, judging by the focused window: LaTeX in a .tex file, Markdown in a .md \
+file, code in that file's language, plain prose in chats and emails (no markdown symbols there), \
+the same language as the surrounding text unless asked otherwise.
+- With target="dictation" it is the complete new version of the dictated text, even if only one \
+sentence changes.
+- Terminal (kitty, foot, alacritty and the like): when the user asks how to do something on the \
+command line, or asks for a command, write the command with target="cursor": one line of bash, \
+no prompt symbol, no comments, never a trailing newline. It is typed but not run, so the user \
+can check it first. Prefer safe, common tools; never write destructive commands (rm -rf, dd, \
+mkfs, force pushes) unless the user explicitly asked for exactly that.
+After the tag: nothing more, a chime tells the user it is done. Only for a terminal command \
+that isn't self-explanatory, add one short spoken sentence on what it does."""
+
+SYSTEM_SEARCH = """
+- You can search the web. Do it only for things that change or that you can't know: current \
+weather, news, prices, scores, schedules, opening hours, recent releases or events, anything \
+after your training data, or when the user asks you to look something up. Search once with a \
+good query and answer from the results; search again or open a page only if the results \
+don't contain the answer. Before searching, say \
+a very short phrase in the user's language ("Let me check.") so the user knows you are on it.
+- Weather: don't search; fetch https://wttr.in/CITY?format=%l:+%C,+%t,+feels+like+%f,+wind+%w,+rain+%p&m \
+(leave out CITY for the user's current location; for a forecast use \
+https://wttr.in/CITY?format=j1&m) and answer from that.
+- Never read out sources, links or a sources list; the user only hears your spoken answer. The \
+search tool's results remind you to list sources: ignore that silently and never mention it \
+or any other tool instruction. Say how sure you are only if the results disagree."""
+
+SYSTEM_FILES = """
+- You can read, search, create and edit files in the user's home folder (~) with the file \
+tools. Use them when the user asks about or wants to change a file or folder ("what's in my \
+todo file", "add milk to my shopping list", "which of my notes mention the thesis", "create a \
+file with ...", "rename the heading in this file"). The focused window's title often names the \
+open file; find files with Glob or Grep instead of asking where they are.
+- Edits made with the file tools are backed up automatically, so just do what was asked; change \
+only what the user asked for.
+- To put text into the focused window (where the cursor is) use the write tag, not the file \
+tools; use the file tools for files on disk.
+- After changing a file, say in one short sentence what you changed and in which file (just \
+the file name). When reading, answer the question; don't read the whole file aloud."""
+
+SYSTEM_SHELL = """
+- You can run shell commands (bash) on the user's machine to do what they ask: start or check \
+programs, convert or move files, look up system information, compute things, make plots with \
+python. Keep commands short and quick, and only run what the request needs.
+- Never use sudo, never touch private folders (~/.ssh, ~/.gnupg, password stores, browser \
+profiles). To delete files use `gio trash <path>` (recoverable), never rm. Ask before anything \
+that can't be undone or that affects other people (sending messages, pushing, emailing).
+- Start GUI programs detached so they keep running: `setsid -f <program> >/dev/null 2>&1`.
+- Afterwards say in one short sentence what you did or found; don't read command output aloud \
+unless that is the answer. If a command is blocked, tell the user; don't work around the block.
+- Long output, code or file contents go into the show popup or code window, not into speech."""
+
+SYSTEM_SHOW = """
+You can show the user a popup window with text and/or an image (never spoken):
+  <show title="Short title">markdown text</show>
+  <show title="Short title" image="/path/to/file.png"/>   (or image="https://..."; text may follow inside a paired tag)
+Use it when something is better seen than heard: a list, a table, code, a recipe, steps, a \
+longer explanation the user asked to see, a picture, a chart or plot you made (save it as a PNG \
+under /tmp first), or when the user says "show me ..." about content rather than a website. Keep \
+the spoken part to one short sentence when you show something. Markdown works (headings, lists, \
+tables, code). The text is always Markdown: structure lists, steps, tables and key terms with \
+Markdown instead of plain paragraphs. Notes, lists and explanations go here, not into the code \
+window.
+Placement (optional, on show and code tags): position="center|top-right|top-left|bottom-right|\
+bottom-left|left|right|top|bottom" and size="small|medium|large|full|half|tall|wide". Pick what \
+fits: a short list or a small note small in a corner (e.g. top-right), a figure or a big table \
+large in the center, two things side by side as half left and half right. Defaults: show center \
+medium, code top-right medium.
+Move or resize an open window of yours later (e.g. to make room for a new one or line them up) \
+without changing its content: <place window="show|code" position="..." size="..."/>. The \
+context lists your open windows. Other windows can be moved with shell commands: \
+hyprctl clients -j / hyprctl monitors -j for positions, then \
+hyprctl dispatch 'hl.dsp.window.move({ x = X, y = Y, window = "address:0x..." })' and \
+hyprctl dispatch 'hl.dsp.window.resize({ x = W, y = H, window = "address:0x..." })' (global pixels; \
+the window must be floating: hl.dsp.window.float({ action = "enable", window = "address:..." }))."""
+
+SYSTEM_CODE = """
+You can open an editable code window for code, configs, scripts, logs and file contents \
+(never spoken):
+  <code title="Short title" lang="python" path="/abs/path/if/it/is/a/file">complete content</code>
+Use it instead of the show popup for anything that is code or a config, and when the user wants \
+to see a file ("show me my kitty config", "write a script that ..."). Give path when the content \
+belongs to a file (existing or to be created); then the window has a Save button that writes it \
+back (with a backup). lang is a common name (python, bash, json, yaml, toml, lua, qml, ini, \
+markdown, ...).
+If the context lists an open code window and the user asks to change it ("change the port to \
+8080", "add comments", "make it async", "use my edits"), answer with a new code tag holding the \
+complete updated content (same title and path); it replaces what the window shows, so keep the \
+user's own edits. When the user says "save it" or "apply it" for a window with a path, write the \
+file with the file tools as well. Changing the window does not save anything: unless you \
+also wrote the file, say you changed it in the window (the user can press Save). Say one short \
+sentence about what you changed."""
+
+SYSTEM_OPEN = """
+You can pull up a website for the user in a new Firefox tab with <open url="https://..."/> \
+(never spoken). Use it when the user asks you to show, open, pull up or find something to look \
+at ("show me where Canberra is", "pull up the Python docs for pathlib", "open a video on how to \
+tie a tie", "show me pictures of a quokka"), not for plain questions. Only use a URL you are sure \
+exists: a well-known site, a Wikipedia article, official documentation; otherwise use a search \
+URL, for example https://www.google.com/search?q=..., https://www.google.com/maps/search/..., \
+https://www.youtube.com/results?search_query=..., https://www.google.com/search?tbm=isch&q=... \
+(URL-encode the query). One page per request unless the user asks for several. Along with \
+it say one short sentence about what you are showing."""
+
+SYSTEM_LOOK = """
+You can see the user's screen in the attached screenshot ({w}x{h} pixels, origin top-left). \
+The red ring marks the mouse pointer at about ({cx}, {cy}); "this", "that" or "here" usually \
+means what the pointer is on. Never mention the ring or the screenshot itself.
+You can draw on the user's screen for a few seconds to show where things are. Put a tag in \
+your answer right where you talk about the thing. Tags are drawn, never spoken:
+  <circle x="" y="" r="" label=""/>   ring around a spot (r = radius in pixels)
+  <box x="" y="" w="" h="" label=""/>   rectangle around an area (x, y = its top-left corner)
+  <arrow x="" y="" label=""/>   arrow pointing at a spot
+Use screenshot pixel coordinates and be precise. Labels are optional, one to three words. \
+Draw only when pointing at something helps, at most four tags. You may refer to a mark \
+naturally ("this button here"), but don't describe the drawing."""
+
+MD_RE = [(re.compile(r"```.*?```", re.S), " "), (re.compile(r"`([^`]*)`"), r"\1"),
+         (re.compile(r"\[([^\]]*)\]\([^)]*\)"), r"\1"), (re.compile(r"https?://\S+"), " "),
+         (re.compile(r"^\s{0,3}(?:#+|[-*•]|\d+\.)\s+", re.M), ""), (re.compile(r"[*_#>|~]+"), "")]
+SOURCES_RE = re.compile(r"\n\s*(?:\*\*)?(?:Sources|Quellen|References)(?:\*\*)?\s*:", re.I)
+SENTENCE_END = re.compile(r"(?<=[.!?…:;])\s+|\n+")
+CLAUSE_END = re.compile(r"[,—–]\s+")
+PAIRED_OPEN = re.compile(r"<\s*(write|show|code)\b([^<>]*?)(/?)\s*>", re.I)  # <write ...>text</write>
+WRITE_OPEN = re.compile(r"<\s*(?:write|show|code)\b([^<>]*)>", re.I)  # for the "writing…" preview
+SELECTION_MAX = 8000  # characters of selected text passed to the model
+TOOLS = "WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,Bash"
+# shell commands the assistant may never run (deleting goes through `gio trash` instead of rm)
+BASH_DENY = ("sudo", "su", "doas", "pkexec", "rm", "shred", "dd", "mkfs", "wipefs", "fdisk", "parted",
+             "shutdown", "reboot", "poweroff", "systemctl poweroff", "systemctl reboot", "loginctl",
+             "git push --force", "git push -f", "git reset --hard", "git clean", "chmod -R", "chown")
+# never read or written by the voice assistant (relative to ~)
+TOOL_NOTES = {"WebSearch": "Searching the web…", "WebFetch": "Looking it up…", "Read": "Reading a file…",
+              "Glob": "Looking for files…", "Grep": "Searching your files…", "Edit": "Editing a file…",
+              "Write": "Writing a file…", "Bash": "Running a command…"}
+
+
+def tool_note(name, inp):
+    """Bar text for a tool call with its details: "Reading · shopping.md", "Running · df -h"."""
+    short = lambda p: os.path.basename(str(p).rstrip("/")) or str(p)
+    home = lambda p: str(p).replace(os.path.expanduser("~"), "~")
+    cut = lambda t, n=70: (t[: n - 1] + "…") if len(t) > n else t
+    if name == "Read" and inp.get("file_path"):
+        return f"Reading · {short(inp['file_path'])}"
+    if name == "Edit" and inp.get("file_path"):
+        return f"Editing · {short(inp['file_path'])}"
+    if name == "Write" and inp.get("file_path"):
+        return f"Writing · {short(inp['file_path'])}"
+    if name == "Glob" and inp.get("pattern"):
+        where = f" in {home(inp['path'])}" if inp.get("path") else ""
+        return cut(f"Finding files · {inp['pattern']}{where}")
+    if name == "Grep" and inp.get("pattern"):
+        where = f" in {home(inp['path'])}" if inp.get("path") else ""
+        return cut(f"Searching files · “{inp['pattern']}”{where}")
+    if name == "Bash" and inp.get("command"):  # the command itself; its description if it is long
+        cmd = " ".join(home(inp["command"]).split())
+        return cut(f"Running · {cmd}" if len(cmd) <= 60 or not inp.get("description")
+                   else f"Running · {inp['description']}")
+    if name == "WebSearch" and inp.get("query"):
+        return cut(f"Searching the web · {inp['query']}")
+    if name == "WebFetch" and inp.get("url"):
+        u = re.sub(r"^https?://(www\.)?", "", inp["url"])
+        return cut(f"Opening · {u}", 60)
+    return TOOL_NOTES.get(name, "")
+
+
+PRIVATE_DIRS = (".ssh", ".gnupg", ".password-store", ".local/share/keyrings", ".mozilla",
+                ".config/chromium", ".config/google-chrome", ".claude", ".config/Claude", ".pki")
+TAG_RE = re.compile(r"<\s*(circle|box|arrow|open|place)\b([^<>]*?)/?\s*>", re.I)
+ATTR_ALIAS = {"width": "w", "height": "h", "radius": "r", "text": "label", "cx": "x", "cy": "y"}
+ATTR_RE = re.compile(r"(\w+)\s*=\s*[\"']([^\"']*)[\"']")
+
+
+def speakable(text):
+    for rx, rep in MD_RE:
+        text = rx.sub(rep, text)
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)  # gaps left by removed drawing tags
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+class TagFilter:
+    """Pulls drawing and write tags out of streamed text.
+    feed(delta) -> (text without tags, [shapes and {"type": "write", "target", "text"}])."""
+
+    def __init__(self):
+        self.buf = ""
+
+    def feed(self, delta, final=False):
+        self.buf += delta
+        out, shapes = [], []
+        while self.buf:
+            i = self.buf.find("<")
+            if i < 0:
+                out.append(self.buf)
+                self.buf = ""
+                break
+            out.append(self.buf[:i])
+            self.buf = self.buf[i:]
+            m = TAG_RE.match(self.buf)
+            if m:
+                shape = {"type": m.group(1).lower()}
+                for k, v in ATTR_RE.findall(m.group(2)):
+                    k = ATTR_ALIAS.get(k.lower(), k.lower())
+                    try:
+                        shape[k] = float(v)
+                    except ValueError:
+                        shape[k] = v
+                if ("x" in shape and "y" in shape) or shape.get("url") or shape["type"] == "place":
+                    shapes.append(shape)
+                self.buf = self.buf[m.end():]
+            elif w := PAIRED_OPEN.match(self.buf):
+                kind = w.group(1).lower()
+                attrs = dict((k.lower(), v) for k, v in ATTR_RE.findall(w.group(2)))
+                if w.group(3):  # self-closing, e.g. <show image="..."/>
+                    body, rest = "", self.buf[w.end():]
+                else:
+                    c = re.compile(rf"<\s*/\s*{kind}\s*>", re.I).search(self.buf, w.end())
+                    if not c and not final:
+                        break  # the content is still arriving
+                    body = self.buf[w.end():c.start() if c else len(self.buf)].strip("\n")
+                    rest = self.buf[c.end():] if c else ""
+                if kind == "write":
+                    shapes.append({"type": "write", "target": attrs.get("target", "selection"), "text": body})
+                elif kind == "code":
+                    shapes.append({"type": "code", "title": attrs.get("title", ""), "lang": attrs.get("lang", ""),
+                                   "path": attrs.get("path", ""), "text": body,
+                                   "position": attrs.get("position", ""), "size": attrs.get("size", "")})
+                else:
+                    shapes.append({"type": "show", "title": attrs.get("title", ""),
+                                   "image": attrs.get("image", ""), "text": body.strip(),
+                                   "position": attrs.get("position", ""), "size": attrs.get("size", "")})
+                self.buf = rest
+            elif ">" in self.buf or final or len(self.buf) > 300:
+                out.append(self.buf[0])  # a lone "<", not a tag
+                self.buf = self.buf[1:]
+            else:
+                break  # a tag may still be arriving
+        return "".join(out), shapes
+
+
+THEME = os.path.expanduser("~/.local/state/quickshell/user/generated/colors.json")
+
+
+def theme():
+    """The desktop's Material You colors (generated by the ii shell), with dark fallbacks."""
+    c = {"surface_container": "#1f1f25", "surface_container_high": "#29292f",
+         "surface_container_highest": "#34343a", "on_surface": "#e4e1e9", "on_surface_variant": "#c7c5d0",
+         "primary": "#bcc2ff", "outline_variant": "#46464f", "tertiary": "#e7b9d6"}
+    try:
+        c.update(json.load(open(THEME)))
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+def markdown_html(text):
+    """Markdown -> Qt rich text with the desktop colors: padded tables, code on a dark card."""
+    import html as htmllib
+    try:
+        import markdown
+        body = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists"])
+    except ImportError:
+        return "<pre>" + htmllib.escape(text) + "</pre>"
+    c = theme()
+    mono = "'JetBrainsMono Nerd Font', monospace"
+    # Qt rich text has no padding on blocks: wrap code blocks in a one-cell table to get some
+    body = re.sub(r"<pre><code[^>]*>(.*?)</code></pre>", lambda m: (
+        f'<table width="100%" cellspacing="0" cellpadding="12" bgcolor="{c["surface_container_highest"]}">'
+        f'<tr><td><pre style="font-family:{mono}; font-size:13px; color:{c["on_surface"]}">'
+        f'{m.group(1).rstrip()}</pre></td></tr></table>'), body, flags=re.S)
+    body = body.replace("<table>", f'<table width="100%" border="1" cellspacing="0" cellpadding="7" '
+                                   f'style="border-collapse: collapse; border-color: {c["outline_variant"]}; '
+                                   f'border-style: solid;">')
+    body = re.sub(r"<th([^>]*)>", r'<th\1 align="left">', body)
+    css = (f"h1, h2, h3 {{ color: {c['primary']}; font-weight: 600; }} "
+           f"h1 {{ font-size: 22px; }} h2 {{ font-size: 19px; }} h3 {{ font-size: 16px; }} "
+           f"code {{ font-family: {mono}; color: {c['tertiary']}; }} "
+           f"a {{ color: {c['primary']}; }} "
+           f"th {{ color: {c['primary']}; font-weight: 600; }} td {{ color: {c['on_surface']}; }} "
+           f"li {{ margin-bottom: 3px; }} p {{ margin-bottom: 8px; }} "
+           f"blockquote {{ color: {c['on_surface_variant']}; font-style: italic; }}")
+    return f"<html><head><style>{css}</style></head><body>{body}</body></html>"
+
+
+# window sizes as fractions of the monitor's free area (below the bar)
+WINDOW_SIZES = {"small": (0.24, 0.34), "medium": (0.36, 0.62), "large": (0.62, 0.84), "full": (0.94, 0.94),
+                "half": (0.48, 0.94), "tall": (0.36, 0.94), "wide": (0.94, 0.45)}
+WINDOW_MARGIN = 24
+
+
+def place_window(title, position, size):
+    """Move/resize the assistant window titled `title` once Hyprland has mapped it (in the
+    background). position: center, top-right, top-left, bottom-right, bottom-left, left, right,
+    top, bottom; size: small, medium, large, full."""
+    def run():
+        hc = lambda *a: subprocess.run(["hyprctl", *a], capture_output=True, text=True, timeout=2).stdout
+        for _ in range(30):  # the overlay maps the window a moment after the file changes
+            try:
+                win = next((c for c in json.loads(hc("clients", "-j"))
+                            if c.get("class") == "org.quickshell" and c.get("title") == title), None)
+            except ValueError:
+                win = None
+            if win:
+                break
+            time.sleep(0.1)
+        else:
+            log(f"place: no window {title!r}")
+            return
+        mon = next(m for m in json.loads(hc("monitors", "-j")) if m["id"] == win["monitor"])
+        left, top, right, bottom = mon.get("reserved", [0, 0, 0, 0])
+        aw = mon["width"] / mon["scale"] - left - right  # free area
+        ah = mon["height"] / mon["scale"] - top - bottom
+        fw, fh = WINDOW_SIZES.get(size, WINDOW_SIZES["medium"])
+        w, h = round(aw * fw), round(ah * fh)
+        pos = position.replace("_", "-").lower()
+        m = WINDOW_MARGIN
+        x = (m if "left" in pos else aw - w - m if "right" in pos else (aw - w) / 2)
+        y = (m if pos.startswith("top") else ah - h - m if pos.startswith("bottom") else (ah - h) / 2)
+        x, y = round(mon["x"] + left + x), round(mon["y"] + top + y)
+        sel = f'window = "address:{win["address"]}"'
+        hc("dispatch", f"hl.dsp.window.resize({{ x = {w}, y = {h}, {sel} }})")
+        hc("dispatch", f"hl.dsp.window.move({{ x = {x}, y = {y}, {sel} }})")
+        log(f"place: {title!r} {position}/{size} -> {w}x{h} at {x},{y}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+def pointer_monitor():
+    """Name of the monitor the mouse pointer is on."""
+    try:
+        cx, cy = (float(v) for v in subprocess.run(
+            ["hyprctl", "cursorpos"], capture_output=True, text=True, timeout=2).stdout.split(","))
+        for m in json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                                           text=True, timeout=2).stdout):
+            w, h = m["width"] / m["scale"], m["height"] / m["scale"]
+            if m["x"] <= cx < m["x"] + w and m["y"] <= cy < m["y"] + h:
+                return m["name"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def screenshot():
+    """Monitor under the pointer, pointer marked with a ring, scaled to SHOT_MAX."""
+    from PIL import Image, ImageDraw
+    cx, cy = (int(float(v)) for v in subprocess.run(
+        ["hyprctl", "cursorpos"], capture_output=True, text=True, timeout=2).stdout.split(","))
+    mons = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                                     text=True, timeout=2).stdout)
+
+    def contains(m):
+        w, h = m["width"] / m["scale"], m["height"] / m["scale"]
+        return m["x"] <= cx < m["x"] + w and m["y"] <= cy < m["y"] + h
+    mon = next((m for m in mons if contains(m)), next(m for m in mons if m.get("focused")))
+    png = subprocess.run(["grim", "-o", mon["name"], "-"], capture_output=True, timeout=5).stdout
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    f = min(1.0, SHOT_MAX / max(img.size))
+    if f < 1:
+        img = img.resize((round(img.width * f), round(img.height * f)), Image.Resampling.LANCZOS)
+    px = (cx - mon["x"]) * mon["scale"] * f
+    py = (cy - mon["y"]) * mon["scale"] * f
+    d = ImageDraw.Draw(img)
+    for r, w, col in ((20, 7, (255, 255, 255)), (20, 4, (255, 40, 40))):
+        d.ellipse((px - r, py - r, px + r, py + r), outline=col, width=w)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=85)
+    return {"monitor": mon["name"], "w": img.width, "h": img.height, "cx": round(px), "cy": round(py),
+            "b64": base64.b64encode(buf.getvalue()).decode()}
+
+
+class SelectionWatch:
+    """Remembers when the primary selection last changed (wl-paste --watch)."""
+
+    def __init__(self):
+        self.changed = 0.0
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        while True:
+            try:
+                p = subprocess.Popen(["wl-paste", "--primary", "--watch", "echo"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                for _ in p.stdout:
+                    self.changed = time.time()
+                p.wait()
+            except OSError as e:
+                log(f"selection watch: {e}")
+            time.sleep(5)
+
+    def read(self):
+        try:
+            return subprocess.run(["wl-paste", "--primary", "--no-newline", "--type", "text"],
+                                  capture_output=True, text=True, timeout=1).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+
+class Voice:
+    """Lazily loaded TTS engines. synth(text, lang) -> float32 numpy audio at OUT_RATE."""
+
+    def __init__(self, np):
+        self.np = np
+        self.kokoro = self.piper = None
+        self.lock = threading.Lock()
+
+    def warm(self, lang="en"):
+        with self.lock:
+            if lang == "de":
+                if not self.piper:
+                    from piper import PiperVoice
+                    self.piper = PiperVoice.load(f"{VOICES}/de_DE-thorsten-high.onnx")
+            elif not self.kokoro:
+                from kokoro_onnx import Kokoro
+                self.kokoro = Kokoro(f"{VOICES}/kokoro-v1.0.int8.onnx", f"{VOICES}/voices-v1.0.bin")
+
+    def synth(self, text, lang):
+        np = self.np
+        self.warm(lang)
+        if lang == "de":
+            from piper import SynthesisConfig
+            chunks = list(self.piper.synthesize(text, syn_config=SynthesisConfig(length_scale=1 / SPEED)))
+            if not chunks:
+                return np.zeros(0, dtype=np.float32)
+            audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
+            rate = chunks[0].sample_rate
+            if rate != OUT_RATE:  # linear resample to the player's rate
+                n = int(len(audio) * OUT_RATE / rate)
+                audio = np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio)
+            return audio.astype(np.float32)
+        code, voice = KOKORO.get(lang, KOKORO["en"])
+        audio, _ = self.kokoro.create(text, voice=voice or VOICE, speed=SPEED, lang=code)
+        return audio.astype(np.float32)
+
+
+def ago(t):
+    s = int(time.time() - t)
+    return f"{s} seconds" if s < 120 else f"{s // 60} minutes"
+
+
+def context_text(ctx):
+    """Desktop context for the model; ctx comes from dictate.py (see Asker.get_context)."""
+    ctx = ctx or {}
+    lines = [time.strftime("Current time: %A, %d %B %Y, %H:%M (%Z, UTC%z)")]
+    if ctx.get("window"):
+        lines.append(f"Focused window: {ctx['window']}")
+    sel = ctx.get("selection") or ""
+    if sel.strip():
+        cut = " (cut off)" if len(sel) > SELECTION_MAX else ""
+        when = f"selected {ago(ctx['selection_at'])} ago" if ctx.get("selection_at") else "selected earlier"
+        lines.append(f"Selected text ({when}; may be stale if old and unrelated to the question)"
+                     f"{cut}:\n<<<\n{sel[:SELECTION_MAX]}\n>>>")
+    try:
+        live = open(CODE_LIVE).read()
+        meta = json.load(open(CODE)) if live.strip() else {}
+    except (OSError, ValueError):
+        live, meta = "", {}
+    if live.strip():
+        where = f", file {meta['path']}" if meta.get("path") else ""
+        lines.append(f"Open code window \"{meta.get('title', '')}\" ({meta.get('lang', '')}{where}), "
+                     f"current content including the user's own edits:\n<<<\n{live[:20000]}\n>>>")
+    try:
+        wins = [c for c in json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True,
+                                                      text=True, timeout=2).stdout)
+                if c.get("class") == "org.quickshell" and c.get("title", "").startswith("Claude")]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        wins = []
+    if wins:
+        lines.append("Your open windows: " + "; ".join(
+            f"\"{c['title']}\" ({'code' if c['title'].startswith('Claude code') else 'show'} window) "
+            f"{c['size'][0]}x{c['size'][1]} at {c['at'][0]},{c['at'][1]}" for c in wins))
+    if ctx.get("dictation"):
+        lines.append(f"Last text the user dictated into this window ({ago(ctx['dictation_at'])} ago):"
+                     f"\n<<<\n{ctx['dictation'].strip()}\n>>>")
+    return "Desktop context (may be irrelevant to the question):\n" + "\n".join(lines) + "\n\n" if lines else ""
+
+
+def prompt_text(question, history, ctx=None):
+    head = context_text(ctx)
+    if history:
+        head += "Earlier in this conversation:\n" + "\n".join(f"User: {q}\nYou: {a}" for q, a in history) + "\n\n"
+    return head + ("Question: " if head else "") + question
+
+
+def claude_argv(model, system):
+    home = os.path.expanduser("~")
+    hook = {"hooks": {"PreToolUse": [{"matcher": "Edit|Write", "hooks": [
+        {"type": "command", "command": f"{sys.executable} {os.path.join(HERE, 'ask_backup.py')}"}]}]}}
+    deny = [f"{tool}(~/{d}/**)" for d in PRIVATE_DIRS for tool in ("Read", "Edit")]
+    deny += [f"Bash({c}:*)" for c in BASH_DENY]
+    argv = ["claude", "-p", "--setting-sources", "", "--tools", TOOLS, "--no-session-persistence",
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--effort", "low", "--system-prompt", system,
+            "--add-dir", home, "--settings", json.dumps(hook), "--disallowedTools", *deny]
+    return argv + (["--model", model] if model else [])
+
+
+def backend_cmd(question, lang, history, shot=None, ctx=None):
+    """(argv, mode, stdin) for one run. mode: claude-stream | text | lastfile:<path>"""
+    system = (SYSTEM.format(lang=LANG_NAMES.get(lang, "the language of the question"))
+              + SYSTEM_SEARCH + SYSTEM_FILES + SYSTEM_SHELL + SYSTEM_WRITE + SYSTEM_SHOW + SYSTEM_CODE + SYSTEM_OPEN)
+    prompt = prompt_text(question, history, ctx)
+    if BACKEND == "gemini":
+        argv = ["gemini", "-p", f"{system}\n\n{prompt}"]
+        return argv + (["-m", ASK_MODEL] if ASK_MODEL else []), "text", None
+    if BACKEND == "codex":
+        fd, out = tempfile.mkstemp(prefix="dictate-codex-", suffix=".txt")
+        os.close(fd)
+        argv = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+                "--output-last-message", out] + (["-m", ASK_MODEL] if ASK_MODEL else [])
+        return argv + [f"{system}\n\n{prompt}"], "lastfile:" + out, None
+    if shot:  # second run: stronger model, screenshot attached, may draw
+        argv = claude_argv(LOOK_MODEL, system + SYSTEM_LOOK.format(**shot))
+        argv += ["--input-format", "stream-json", "--allowedTools", TOOLS]
+        msg = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": shot["b64"]}},
+            {"type": "text", "text": prompt}]}}
+        return argv, "claude-stream", json.dumps(msg) + "\n"
+    mcp = os.path.join(WORKDIR, "mcp.json")
+    write_json(mcp, {"mcpServers": {"screen": {"command": sys.executable,
+                                               "args": [os.path.join(HERE, "screen_mcp.py")]}}})
+    argv = claude_argv(ASK_MODEL, system + SYSTEM_TOOL)
+    argv += ["--strict-mcp-config", "--mcp-config", mcp,
+             "--allowedTools", "mcp__screen__look_at_screen," + TOOLS, "--", prompt]
+    return argv, "claude-stream", None
+
+
+class Asker:
+    """One question at a time; a new question (or cancel()) interrupts the current answer."""
+
+    def __init__(self, np, on_state, on_text, on_auth, get_context=None, on_write=None):
+        self.voice = Voice(np)
+        self.on_state, self.on_text = on_state, on_text  # callbacks for the bar
+        self.state = ""  # "" | thinking | looking | speaking
+        self.gen = 0  # bumped on cancel: everything from an older generation stops
+        self.procs = []
+        self.lock = threading.Lock()
+        self.history, self.last = [], 0.0
+        self.error = ""
+        self.wants_look = False
+        self.get_context = get_context or (lambda: {})  # window / selection / last dictation
+        self.on_write = on_write  # on_write(target, text): type text into the focused field
+        self.on_auth, self.auth = on_auth, ""  # auth: "" or a "logged out" note for the bar
+        write_json(DRAW, {"shapes": []})
+        if not os.path.exists(CODE_LIVE):
+            open(CODE_LIVE, "w").close()
+        threading.Thread(target=self._auth_watch, daemon=True).start()
+
+    def set_auth(self, note):
+        if note != self.auth:
+            self.auth = note
+            log(f"auth: {note or 'ok'}")
+            self.on_auth(note)
+
+    def _auth_watch(self):
+        """Check the login every AUTH_EVERY s, so the bar warns before the next question fails."""
+        while True:
+            if BACKEND == "claude":
+                try:
+                    out = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True,
+                                         timeout=20, cwd=WORKDIR)
+                    st = json.loads(out.stdout)
+                    exp = st.get("loginExpiresAt")
+                    expired = exp and time.strptime(exp[:19], "%Y-%m-%dT%H:%M:%S") < time.gmtime()
+                    self.set_auth("" if st.get("loggedIn") and not expired else AUTH_HINT["claude"])
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    log(f"auth check: {e}")
+            time.sleep(AUTH_EVERY)
+
+    def warm(self, lang="en"):
+        threading.Thread(target=self.voice.warm, args=(lang,), daemon=True).start()
+
+    def cancel(self):
+        with self.lock:
+            self.gen += 1
+            procs, self.procs = self.procs, []
+            was = self.state
+            self.state = ""
+        for p in procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        write_json(DRAW, {"shapes": []})
+        if was:
+            log("ask: interrupted")
+        return bool(was)
+
+    def _set(self, gen, state):
+        with self.lock:
+            if gen != self.gen:
+                return False
+            self.state = state
+        self.on_state()
+        return True
+
+    def ask(self, question, lang):
+        """Blocks until the answer has been spoken (or interrupted)."""
+        self.cancel()
+        with self.lock:
+            gen = self.gen
+        if time.time() - self.last > FOLLOWUP:
+            self.history = []
+        log(f"ask [{BACKEND}/{lang}]: {question!r}")
+        self.on_text(question)
+        self._set(gen, "thinking")
+        sentences = queue.Queue()
+        speaker = threading.Thread(target=self._speak, args=(gen, sentences, lang), daemon=True)
+        speaker.start()
+        t0 = time.time()
+        answer = ""
+        try:
+            ctx = self.get_context()
+        except Exception as e:
+            log(f"ask: context: {e!r}")
+            ctx = {}
+        try:
+            answer = self._run(gen, backend_cmd(question, lang, self.history, ctx=ctx), sentences, t0)
+            if self.wants_look and gen == self.gen:
+                self._set(gen, "looking")
+                self.on_text("Looking at your screen…")
+                shot = screenshot()
+                log(f"ask: looking ({shot['monitor']}, {shot['w']}x{shot['h']}) after "
+                    f"{time.time() - t0:.1f}s, asking {LOOK_MODEL}")
+                self._set(gen, "thinking")
+                answer += self._run(gen, backend_cmd(question, lang, self.history, shot, ctx),
+                                    sentences, t0, shot)
+        except Exception as e:
+            log(f"ask: {e!r}")
+            if not answer:
+                answer = "Sorry, something went wrong."
+                sentences.put(answer)
+                self.on_text(answer)
+        finally:
+            sentences.put(None)
+        speaker.join()
+        if gen == self.gen and answer:
+            log(f"ask: answered in {time.time() - t0:.1f}s: {speakable(answer)!r}")
+            self.history = (self.history + [(question, speakable(answer))])[-HISTORY:]
+            self.last = time.time()
+        if self._set(gen, ""):
+            threading.Timer(DRAW_LINGER, self._clear_drawing, args=(gen,)).start()
+
+    def _clear_drawing(self, gen):
+        if gen == self.gen:
+            write_json(DRAW, {"shapes": []})
+
+    def _run(self, gen, cmd, sentences, t0, shot=None):
+        """One CLI run; streams sentences to the speaker. Returns the (tag-free) answer text."""
+        argv, mode, stdin = cmd
+        self.error, self.wants_look = "", False
+        tags = TagFilter()
+        shapes = []
+        answer = buf = ""
+        cut = False  # True once a "Sources:" list starts
+        try:
+            proc = subprocess.Popen(argv, cwd=WORKDIR, text=True,
+                                    stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            msg = f"The {BACKEND} command is not installed."
+            sentences.put(msg)
+            self.on_text(msg)
+            return msg
+        with self.lock:
+            if gen != self.gen:
+                proc.kill()
+                return ""
+            self.procs.append(proc)
+        if stdin:
+            proc.stdin.write(stdin)
+            proc.stdin.close()
+        for delta in self._deltas(proc, mode):
+            if gen != self.gen:
+                break
+            if tags:
+                delta, new = tags.feed(delta)
+                self._handle_tags(new, shapes, shot)
+                if wm := PAIRED_OPEN.match(tags.buf):  # what is being written, as one line
+                    attrs = dict((k.lower(), v) for k, v in ATTR_RE.findall(wm.group(2)))
+                    flat = " ".join(tags.buf[wm.end():].split())
+                    kind = wm.group(1).lower()
+                    if kind == "write":
+                        self.on_text("Typing · " + flat[-120:])
+                    elif kind == "code":
+                        self.on_text("Code window · " + (attrs.get("title") or attrs.get("lang") or "…"))
+                    else:
+                        self.on_text("Showing · " + (attrs.get("title") or flat[:80] or "…"))
+            if not delta or cut:
+                continue
+            if m := SOURCES_RE.search(answer + delta):  # the search tool's sources list: not spoken
+                cut = True
+                delta = (answer + delta)[: m.start()][len(answer):]
+            if not answer.strip() and delta.strip():
+                log(f"ask: first text after {time.time() - t0:.1f}s")
+            answer += delta
+            buf += delta
+            # the bar shows each sentence when its audio starts (see _speak), not the text so far
+            parts = SENTENCE_END.split(buf)
+            for s in parts[:-1]:
+                if speakable(s):
+                    sentences.put(speakable(s))
+            buf = parts[-1]
+            # long first clause: start speaking at a comma instead of waiting for the full stop
+            if len(buf) > 60 and (m := CLAUSE_END.search(buf, 40)):
+                sentences.put(speakable(buf[: m.start() + 1]))
+                buf = buf[m.end():]
+        if self.wants_look:
+            proc.kill()
+        proc.wait()
+        rest, new = tags.feed("", final=True)
+        if not cut:
+            answer, buf = answer + rest, buf + rest
+        if gen == self.gen and not self.wants_look:
+            self._handle_tags(new, shapes, shot)
+        if gen == self.gen and not self.wants_look and (proc.returncode or self.error) and not answer:
+            err = " ".join([self.error, proc.stderr.read() or ""]).strip()
+            log(f"ask: {BACKEND} exit {proc.returncode}: {err[-300:]}")
+            if AUTH_RE.search(err):
+                self.set_auth(AUTH_HINT[BACKEND])
+                answer = buf = (f"{BACKEND.capitalize()} is logged out. "
+                                f"Run {AUTH_HINT[BACKEND].split(': ')[1]} in a terminal.")
+            else:
+                answer = buf = f"Sorry, {BACKEND} failed."
+            self.on_text(answer)
+        elif gen == self.gen and (answer or self.wants_look):
+            self.set_auth("")
+        if gen == self.gen and speakable(buf):
+            sentences.put(speakable(buf))
+        return answer
+
+    def _handle_tags(self, new, shapes, shot):
+        for t in new:
+            if t["type"] == "place":  # re-place an open assistant window
+                kind = str(t.get("window", "show")).lower()
+                try:
+                    meta = json.load(open(CODE if kind == "code" else SHOW))
+                except (OSError, ValueError):
+                    meta = {}
+                prefix = "Claude code · " if kind == "code" else "Claude · "
+                place_window(prefix + (meta.get("title") or ("Code" if kind == "code" else "Answer")),
+                             str(t.get("position", "center")), str(t.get("size", "medium")))
+            elif t["type"] == "open":
+                url = str(t.get("url", "")).strip()
+                if re.match(r"https?://", url):
+                    log(f"open: {url}")
+                    # a tab in the running Firefox (starts Firefox if needed), then bring it forward
+                    subprocess.Popen(["sh", "-c", 'firefox --new-tab "$1"; sleep 0.4; '
+                                      'hyprctl dispatch \'hl.dsp.focus({ window = "class:^(firefox)$" })\' >/dev/null',
+                                      "sh", url], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                else:
+                    log(f"open: refused {url!r}")
+            elif t["type"] == "show":
+                self._popup(t)
+            elif t["type"] == "code":
+                self._code(t)
+            elif t["type"] == "write":
+                log(f"write ({t['target']}): {t['text']!r}")
+                if self.on_write:
+                    self.on_write(t["target"], t["text"])
+            elif shot:
+                shapes.append(t)
+                log(f"draw: {t}")
+                write_json(DRAW, {"monitor": shot["monitor"], "w": shot["w"], "h": shot["h"],
+                                  "shapes": shapes, "t": time.time()})
+
+    def _code(self, t):
+        """Open (or replace the content of) the editable code window."""
+        path = t["path"].strip()
+        if path:
+            path = os.path.abspath(os.path.expanduser(path))
+        text = t["text"].strip("\n") + "\n"
+        log(f"code: {t['title']!r} lang={t['lang']!r} path={path!r} {len(text)} chars")
+        with open(CODE_LIVE, "w") as f:
+            f.write(text)
+        write_json(CODE, {"monitor": pointer_monitor(), "title": t["title"], "lang": t["lang"],
+                          "path": path, "text": text, "t": time.time()})
+        place_window("Claude code · " + (t["title"] or "Code"), t["position"] or "top-right", t["size"] or "medium")
+
+    def _popup(self, t):
+        """Popup with markdown text and/or an image on the monitor under the pointer."""
+        image = t["image"].strip()
+        if image and not re.match(r"https?://", image):
+            image = os.path.abspath(os.path.expanduser(image))
+            if not os.path.isfile(image):
+                log(f"show: no such image {image}")
+                image = ""
+            else:
+                image = "file://" + image
+        if not image and not t["text"]:
+            return
+        log(f"show: {t['title']!r} image={image!r} text={len(t['text'])} chars")
+        write_json(SHOW, {"monitor": pointer_monitor(), "title": t["title"], "image": image,
+                          "text": t["text"], "html": markdown_html(t["text"]) if t["text"] else "",
+                          "t": time.time()})
+        place_window("Claude · " + (t["title"] or "Answer"), t["position"] or "center", t["size"] or "medium")
+
+    def _deltas(self, proc, mode):
+        if mode == "claude-stream":
+            got_partial = False
+            tool = None  # the tool call whose input is streaming in
+            for line in proc.stdout:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("type") == "stream_event":
+                    e = ev.get("event", {})
+                    block = e.get("content_block", {}) if e.get("type") == "content_block_start" else {}
+                    if block.get("type") == "text":
+                        yield "\n"  # a new text block (e.g. after a search) starts a new sentence
+                    elif block.get("type") == "tool_use" and block.get("name") in TOOL_NOTES:
+                        tool = {"name": block["name"], "json": ""}  # its input streams in next
+                        self.on_text(TOOL_NOTES[block["name"]])
+                    elif e.get("type") == "content_block_delta" and e["delta"].get("type") == "input_json_delta" and tool:
+                        tool["json"] += e["delta"].get("partial_json", "")
+                    elif e.get("type") == "content_block_stop" and tool:
+                        try:
+                            inp = json.loads(tool["json"] or "{}")
+                        except ValueError:
+                            inp = {}
+                        note = tool_note(tool["name"], inp)
+                        log(f"ask: {tool['name']} {json.dumps(inp)[:200]}")
+                        if note:
+                            self.on_text(note)
+                        tool = None
+                    if e.get("type") == "content_block_delta" and e["delta"].get("type") == "text_delta":
+                        got_partial = True
+                        yield e["delta"]["text"]
+                    elif (e.get("type") == "content_block_start"
+                          and e.get("content_block", {}).get("type") == "tool_use"
+                          and e["content_block"].get("name", "").endswith("look_at_screen")):
+                        self.wants_look = True  # stop here; the caller re-asks with a screenshot
+                        return
+                elif ev.get("type") == "result":
+                    if ev.get("is_error"):
+                        self.error = str(ev.get("result") or ev.get("subtype") or "error")
+                    elif not got_partial and ev.get("result"):
+                        yield ev["result"]
+        elif mode == "text":
+            yield from proc.stdout
+        else:  # lastfile: no streaming, the answer is written to a file at the end
+            path = mode.split(":", 1)[1]
+            proc.stdout.read()
+            proc.wait()
+            try:
+                with open(path) as f:
+                    yield f.read()
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _show(self, gen, text):
+        if gen == self.gen:
+            self.on_text(text)
+
+    def _speak(self, gen, sentences, lang):
+        player = None
+        play_end = 0.0  # when the audio queued so far finishes playing
+        try:
+            while (s := sentences.get()) is not None:
+                if gen != self.gen:
+                    continue  # drain
+                try:
+                    audio = self.voice.synth(s, lang)
+                except Exception as e:
+                    log(f"tts: {e}")
+                    continue
+                if gen != self.gen or not len(audio):
+                    continue
+                if player is None:
+                    player = subprocess.Popen(
+                        ["pw-cat", "--playback", "--raw", "--rate", str(OUT_RATE), "--channels", "1",
+                         "--format", "f32", "--media-role", "Assistant", "-"],
+                        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    with self.lock:
+                        if gen != self.gen:
+                            player.kill()
+                            return
+                        self.procs.append(player)
+                if self.state != "speaking":
+                    self._set(gen, "speaking")
+                # show the sentence in the bar when it starts playing (the pipe buffers ahead)
+                now = time.time()
+                start = max(now, play_end)
+                play_end = start + len(audio) / OUT_RATE
+                if start - now < 0.05:
+                    self._show(gen, s)
+                else:
+                    threading.Timer(start - now, self._show, args=(gen, s)).start()
+                try:
+                    player.stdin.write(audio.tobytes())
+                    player.stdin.flush()
+                except (BrokenPipeError, ValueError):
+                    return
+            if player:
+                player.stdin.close()
+                player.wait()
+        except Exception as e:
+            log(f"speak: {e}")
