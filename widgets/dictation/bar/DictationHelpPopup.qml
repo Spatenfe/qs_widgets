@@ -1,4 +1,5 @@
-// Short tutorial for dictation + Ask Claude, opened by right-clicking the dictation pill.
+// Overview of dictation + Ask Claude, opened by right-clicking the dictation pill: three columns
+// (dictation, asking and the pill | screen, windows, files | messages, sessions, Claude tab).
 // Looks like the bar's StyledPopup, opens centered below `anchorItem` (the pill) on that
 // pill's screen. Closes on click, when the pointer leaves it, or after a minute.
 import qs.modules.common
@@ -14,10 +15,11 @@ LazyLoader {
     property Item anchorItem
     property color green: "#6fdc8c"
     property color orange: "#f0a070"
-    readonly property real columnWidth: 560
-    readonly property real columnGap: 32
-    readonly property real contentWidth: columnWidth * 2 + columnGap
-    readonly property real sayWidth: 235  // inside a column: what to do / say
+    readonly property real columnWidth: 420
+    readonly property real columnGap: 28
+    readonly property real contentWidth: columnWidth * 3 + columnGap * 2
+    readonly property real sayWidth: 180  // inside a column: what to do / say
+    readonly property color muted: Appearance.colors.colOnSurfaceVariant
     active: open
 
     // header: icon + title on the left, the shortcut as a chip on the right
@@ -140,7 +142,7 @@ LazyLoader {
                 onTriggered: root.open = false
             }
 
-            RowLayout {  // two columns: dictation + basics | screen, windows, files
+            RowLayout {  // three columns
                 id: content
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: bg.pad }
                 spacing: 0
@@ -160,16 +162,20 @@ LazyLoader {
 
                     Section { icon: "forum"; title: "Ask Claude"; keys: "Ctrl + Shift + D"; accent: root.orange }
                     Tip { accent: root.orange; say: "Hold, ask, release"; does: "Spoken answer; follow-ups keep context" }
-                    Tip { accent: root.orange; say: "Any key press or click"; does: "Stops the answer" }
-                    Tip { accent: root.orange; say: "Watch the pill"; does: "Shows what Claude is doing right now" }
+                    Tip { accent: root.orange; say: "Ctrl + D or Ctrl + Shift + D"; does: "Stops the answer" }
                     Tip { accent: root.orange; say: "News, weather, scores"; does: "Searches the web (a bit slower)" }
                     Tip { accent: root.orange; say: "“Show me / pull up …”"; does: "Opens it in a Firefox tab" }
 
                     Divider {}
 
-                    Section { icon: "mouse"; title: "This pill"; keys: ""; accent: Appearance.colors.colOnSurfaceVariant }
-                    Tip { say: "Left click"; does: "Load / unload speech model, stop answer" }
-                    Tip { say: "Right click"; does: "This help" }
+                    Section { icon: "mouse"; title: "This pill"; keys: ""; accent: root.muted }
+                    Tip { say: "Click while dictating"; does: "Stops; nothing is typed or asked" }
+                    Tip { say: "Click while it speaks"; does: "The whole answer; click again to close" }
+                    Tip { say: "Click while it thinks"; does: "Stops the answer" }
+                    Tip { say: "Click while recording notes"; does: "Live bullet points" }
+                    Tip { say: "Click otherwise"; does: "Loads / unloads the speech model" }
+                    Tip { say: "Middle click"; does: "Claude tab (history, typed questions)" }
+                    Tip { say: "Right click"; does: "This overview" }
                     Tip { say: "Red key icon"; does: "Claude logged out; click to log in" }
                 }
 
@@ -186,8 +192,9 @@ LazyLoader {
                     Layout.alignment: Qt.AlignTop
                     spacing: 6
 
-                    Section { icon: "screenshot_monitor"; title: "Screen & text"; keys: ""; accent: root.orange }
+                    Section { icon: "screenshot_monitor"; title: "Screen, pages & text"; keys: ""; accent: root.orange }
                     Tip { accent: root.orange; say: "“What's this?”  “Point at …”"; does: "Looks at your screen and draws on it" }
+                    Tip { accent: root.orange; say: "“Summarize this page / PDF”"; does: "Reads the whole page open in Firefox" }
                     Tip { accent: root.orange; say: "Select text, “translate this”"; does: "Replaces it; “explain this” answers aloud" }
                     Tip { accent: root.orange; say: "“Fix the grammar”"; does: "Rewrites what you just dictated" }
                     Tip { accent: root.orange; say: "“Write a paragraph about …”"; does: "Types at the cursor, chimes when done" }
@@ -198,8 +205,7 @@ LazyLoader {
                     Section { icon: "web_asset"; title: "Windows"; keys: ""; accent: root.orange }
                     Tip { accent: root.orange; say: "“Show me a recipe / a plot”"; does: "Popup with text or image, copy buttons" }
                     Tip { accent: root.orange; say: "“Show me my kitty config”"; does: "Editable code window; Ctrl+S or “save it”" }
-                    Tip { accent: root.orange; say: "“Change the port to 8080”"; does: "Edits the open window, keeps your edits" }
-                    Tip { accent: root.orange; say: "“In the corner”  “side by side”"; does: "Places, moves, resizes windows (any app)" }
+                    Tip { accent: root.orange; say: "“In the corner”  “side by side”"; does: "Places, moves, resizes windows" }
                     Tip { accent: root.orange; say: "Esc or close"; does: "Closes a popup or code window" }
 
                     Divider {}
@@ -208,6 +214,52 @@ LazyLoader {
                     Tip { accent: root.orange; say: "“Add milk to my shopping list”"; does: "Reads and edits files, backed up first" }
                     Tip { accent: root.orange; say: "“How much disk space is free?”"; does: "Runs commands; no sudo, deletes to trash" }
                     Tip { accent: root.orange; say: "Off limits"; does: "~/.ssh, keyrings, passwords, browser profiles" }
+                    Tip { accent: root.orange; say: "“How is my Jupiter job doing?”"; does: "Reads your jobs and logs (open ssh jupiter)" }
+                    Tip { accent: root.orange; say: "“Tell me when job 123 finishes”"; does: "Notification + spoken note; reads the log if it failed" }
+                }
+
+                Rectangle {  // column divider
+                    Layout.fillHeight: true
+                    Layout.leftMargin: root.columnGap / 2
+                    Layout.rightMargin: root.columnGap / 2
+                    implicitWidth: 1
+                    color: Appearance.colors.colLayer0Border
+                }
+
+                ColumnLayout {
+                    Layout.preferredWidth: root.columnWidth
+                    Layout.alignment: Qt.AlignTop
+                    spacing: 6
+
+                    Section { icon: "chat"; title: "Messages"; keys: "Slack · Discord"; accent: root.orange }
+                    Tip { accent: root.orange; say: "“Tell Anna on Slack I'm late”"; does: "Sent in the background, as you" }
+                    Tip { accent: root.orange; say: "“Message Max on Discord: …”"; does: "Discord comes up for ~2 s to type it" }
+                    Tip { accent: root.orange; say: "Orange text in the pill"; does: "Waiting: “send” / “yes”, or “cancel”" }
+                    Tip { accent: root.orange; say: "“Yes, send her that”"; does: "Longer replies work too; “make it shorter” edits" }
+                    Tip { accent: root.orange; say: "“Send her ~/notes.pdf”, “… this PDF”"; does: "Attaches files (Slack); always asks first" }
+                    Tip { accent: root.orange; say: "“What did Anna write on Slack?”"; does: "Reads the chat" }
+
+                    Divider {}
+
+                    Section { icon: "radio_button_checked"; title: "Notes"; keys: "Ctrl + Alt + D"; accent: "#ff6b6b" }
+                    Tip { accent: "#ff6b6b"; say: "Ctrl + Alt + D"; does: "Records mic + computer audio; again to stop" }
+                    Tip { accent: "#ff6b6b"; say: "Click the pill meanwhile"; does: "Live bullet points in a corner window" }
+                    Tip { accent: "#ff6b6b"; say: "When it stops"; does: "Raw + tidy notes in Obsidian/Notes, who said what" }
+                    Tip { accent: "#ff6b6b"; say: "“Summary”, “to-do list”, …"; does: "Type or say what Claude should do with them" }
+                    Tip { accent: "#ff6b6b"; say: "Others in the call"; does: "Ask them before you record" }
+
+                    Divider {}
+
+                    Section { icon: "terminal"; title: "Claude Code sessions"; keys: ""; accent: root.orange }
+                    Tip { accent: root.orange; say: "“Tell the cluster session to …”"; does: "Types it into that session, presses Enter" }
+                    Tip { accent: root.orange; say: "“… as a draft”"; does: "Pastes it without sending" }
+
+                    Divider {}
+
+                    Section { icon: "neurology"; title: "Claude tab"; keys: "Middle click"; accent: root.muted }
+                    Tip { say: "Every dictation and answer"; does: "Copy it, or paste it into your last window" }
+                    Tip { say: "Type a question"; does: "Answered there in text, never spoken" }
+                    Tip { say: "Send / Cancel"; does: "For a chat message that's waiting" }
                 }
             }
         }

@@ -1,10 +1,14 @@
 // Push-to-talk dictation pill (see ~/.config/hypr/custom/scripts/dictate.py)
 // Reads $XDG_RUNTIME_DIR/dictate.state and dictate.preview; shows the live transcript in green
 // while dictating, plus a front/back chip (dictate.target) when "go to start/end" is in use.
-// Click to load/unload the Whisper model from the GPU. Right-click: short tutorial popup.
+// Click: while dictating, stop and throw it away (nothing typed / asked); while Claude speaks,
+// the whole answer in a popup until the next click; while it thinks, stop the answer; otherwise
+// load/unload the speech model. Middle-click: history + typed questions in the left sidebar.
+// Right-click: overview popup.
 // Ask mode (Ctrl+Shift+D, dictate.mode = ask) is drawn in orange: listening -> thinking -> speaking
-// with the answer as text; a click while answering stops it. dictate.auth holds a "logged out"
+// with the answer as text. dictate.auth holds a "logged out"
 // note: shown in red while idle, and a click then opens a terminal to log in again.
+import qs
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
@@ -20,6 +24,12 @@ BarGroup {
     property string target: ""  // front | back | "" (wherever the cursor is)
     property string mode: "type"  // type | ask
     property string auth: ""  // "" or e.g. "Claude logged out · run: claude auth login"
+    property string pending: ""  // "" or "To Anna (Slack): …": a chat message waiting for "send"
+    property var notes: ({})  // notes recorder (Ctrl+Alt+D): {recording: {started} | null, popup: {state, title, …}}
+    readonly property bool notesRecording: !!notes.recording
+    readonly property var notesPopup: notes.popup ?? ({})
+    readonly property bool notesPopupShown: notesPopup.state === "polishing" || notesPopup.state === "done"
+    property string notesElapsed: ""  // "12:34" while recording
     readonly property bool looking: dictState === "looking"  // taking a screenshot for Claude
     readonly property bool thinking: dictState === "thinking" || looking
     readonly property bool speaking: dictState === "speaking"
@@ -64,6 +74,34 @@ BarGroup {
         onLoaded: root.mode = text().trim() || "type"
         onLoadFailed: root.mode = "type"
     }
+    property FileView pendingFile: FileView {
+        path: root.runDir + "/dictate.pending"
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: root.pending = text().trim()
+        onLoadFailed: root.pending = ""
+    }
+    property FileView notesFile: FileView {
+        path: root.runDir + "/dictate.notes"
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            try { root.notes = JSON.parse(text()) } catch (e) { root.notes = ({}) }
+        }
+        onLoadFailed: root.notes = ({})
+    }
+    property Timer notesClock: Timer {
+        interval: 1000
+        repeat: true
+        triggeredOnStart: true
+        running: root.notesRecording
+        onTriggered: {
+            const s = Math.max(0, Math.floor(Date.now() / 1000 - (root.notes.recording?.started ?? Date.now() / 1000)))
+            const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = s % 60
+            root.notesElapsed = (h > 0 ? h + ":" + String(m).padStart(2, "0") : String(m).padStart(2, "0")) + ":" + String(sec).padStart(2, "0")
+        }
+        onRunningChanged: if (!running) root.notesElapsed = ""
+    }
     property FileView authFile: FileView {
         path: root.runDir + "/dictate.auth"
         watchChanges: true
@@ -76,7 +114,7 @@ BarGroup {
         interval: 2000
         repeat: true
         running: root.dictState === "offline" || root.dictState === "loading"
-        onTriggered: { root.stateFile.reload(); root.previewFile.reload(); root.targetFile.reload(); root.modeFile.reload(); root.authFile.reload() }
+        onTriggered: { root.stateFile.reload(); root.previewFile.reload(); root.targetFile.reload(); root.modeFile.reload(); root.authFile.reload(); root.pendingFile.reload(); root.notesFile.reload() }
     }
 
     // Width: natural size up to 420 px, but BarContent lets this pill shrink to the space
@@ -84,28 +122,59 @@ BarGroup {
     MouseArea {
         id: pillArea
         Layout.fillWidth: true
-        Layout.minimumWidth: icon.implicitWidth + (targetChip.visible ? targetChip.implicitWidth + 6 : 0) + 12
+        Layout.minimumWidth: icon.implicitWidth + (targetChip.visible ? targetChip.implicitWidth + 6 : 0)
+                             + (notesChip.visible ? notesChip.implicitWidth + 6 : 0) + 12
         Layout.maximumWidth: implicitWidth
         implicitWidth: row.implicitWidth + 12
         implicitHeight: row.implicitHeight
         cursorShape: Qt.PointingHandCursor
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
 
         DictationHelpPopup {
             id: helpPopup
             anchorItem: pillArea
         }
+        DictationAnswerPopup {
+            id: answerPopup
+            anchorItem: pillArea
+            speaking: root.speaking
+        }
+        NotesPopup {  // after a notes recording: what should Claude do with them?
+            anchorItem: pillArea
+            notes: root.notesPopup
+        }
+        NotesLiveWindow {  // live bullets while recording (pill click toggles it)
+            anchorItem: pillArea
+            elapsed: root.notesElapsed
+        }
         onClicked: mouse => {
+            if (mouse.button === Qt.MiddleButton) {
+                GlobalStates.sidebarLeftOpen = !GlobalStates.sidebarLeftOpen
+                return
+            }
             if (mouse.button === Qt.RightButton) {
                 helpPopup.open = !helpPopup.open
                 return
             }
             helpPopup.open = false
-            if (root.auth !== "" && !root.active) {
+            const dictate = Quickshell.env("HOME") + "/.config/hypr/custom/scripts/dictate.sh"
+            if (answerPopup.open) {  // second click: close the full answer
+                answerPopup.open = false
+            } else if (root.speaking) {  // the whole answer, not just the sentence being spoken
+                answerPopup.open = true
+            } else if (root.listening || root.transcribing || root.awaiting) {
+                Quickshell.execDetached([dictate, "discard"])  // stop, nothing gets typed or asked
+            } else if (root.thinking) {
+                Quickshell.execDetached([dictate, "model"])  // stops the answer being thought out
+            } else if (root.notesRecording) {
+                Quickshell.execDetached([dictate, "noteslive"])  // live bullets; never stops the recording
+            } else if (root.notesPopupShown) {
+                Quickshell.execDetached([dictate, "notesclose"])  // closes the notes popup (not the model)
+            } else if (root.auth !== "" && !root.active) {
                 const login = root.auth.split("run: ")[1] || "claude auth login"
                 Quickshell.execDetached(["kitty", "--title", "Log in", "sh", "-c", login + "; echo; read -p 'Done. Press Enter to close.' _"])
             } else {
-                Quickshell.execDetached([Quickshell.env("HOME") + "/.config/hypr/custom/scripts/dictate.sh", "model"])
+                Quickshell.execDetached([dictate, "model"])  // also stops an answer being thought out
             }
         }
 
@@ -141,6 +210,39 @@ BarGroup {
                     alwaysRunToEnd: true
                     NumberAnimation { to: 1.18; duration: 450; easing.type: Easing.InOutSine }
                     NumberAnimation { to: 1.0; duration: 450; easing.type: Easing.InOutSine }
+                }
+            }
+
+            // notes recording (Ctrl+Alt+D): red dot + elapsed time, beside whatever else the pill shows
+            Rectangle {
+                id: notesChip
+                Layout.alignment: Qt.AlignVCenter
+                visible: root.notesRecording || root.notesPopup.state === "polishing"
+                implicitWidth: notesRow.implicitWidth + 10
+                implicitHeight: notesRow.implicitHeight + 2
+                radius: height / 2
+                color: Qt.rgba(1, 0.42, 0.42, 0.15)
+                RowLayout {
+                    id: notesRow
+                    anchors.centerIn: parent
+                    spacing: 4
+                    Rectangle {
+                        width: 7; height: 7; radius: 3.5
+                        color: root.red
+                        SequentialAnimation on opacity {
+                            running: root.notesRecording
+                            loops: Animation.Infinite
+                            NumberAnimation { to: 0.3; duration: 700 }
+                            NumberAnimation { to: 1; duration: 700 }
+                        }
+                    }
+                    StyledText {
+                        text: root.notesRecording ? root.notesElapsed : "notes…"
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                        font.weight: Font.DemiBold
+                        font.features: { "tnum": 1 }
+                        color: root.red
+                    }
                 }
             }
 
@@ -182,7 +284,8 @@ BarGroup {
             Item {
                 id: previewBox
                 Layout.alignment: Qt.AlignVCenter
-                readonly property string shown: !root.active && root.auth !== "" ? root.auth.split(" · ")[0]
+                readonly property string shown: !root.active && root.pending !== "" ? root.pending.replace(/\s+/g, " ") + " · say “send”"
+                                              : !root.active && root.auth !== "" ? root.auth.split(" · ")[0]
                                               : root.thinking && root.preview === "" ? "Thinking…"
                                               : root.awaiting ? "say “enter” to send"
                                               : root.preview !== "" ? root.preview.replace(/\s+/g, " ")  // one line, always
@@ -193,7 +296,7 @@ BarGroup {
                 readonly property real charsPerSecond: 25  // the voice speaks ~25 characters per second (measured)
                 property string page: ""   // the words on screen while paging
                 property int pageStart: 0  // where they start in `shown`
-                visible: (root.active || root.auth !== "") && shown !== ""
+                visible: (root.active || root.auth !== "" || root.pending !== "") && shown !== ""
                 clip: true
                 // While dictating / answering the pill takes its full width right away, so it doesn't
                 // grow word by word; otherwise (logged-out note) it fits the text.
@@ -255,7 +358,7 @@ BarGroup {
                     anchors.verticalCenter: parent.verticalCenter
                     width: previewBox.width
                     text: previewBox.paging && previewBox.page !== "" ? previewBox.page : previewBox.shown
-                    color: root.active ? root.accent : root.red
+                    color: root.active ? root.accent : root.pending !== "" ? root.orange : root.red
                     opacity: root.thinking ? 0.6 : root.preview !== "" && !root.awaiting ? 1 : 0.6
                     font.pixelSize: Appearance.font.pixelSize.small
                     font.italic: root.listening  // live preview; upright = final text

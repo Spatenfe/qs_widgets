@@ -64,10 +64,20 @@ MouseArea {
                 width: ring.implicitSize
                 height: ring.implicitSize
                 MaterialSymbol {
+                    id: icon
                     anchors.centerIn: parent
                     font.weight: Font.DemiBold
                     fill: 1
-                    text: "dns"
+                    // spins while a refresh runs (click to refresh)
+                    text: JupiterStatus.loading ? "sync" : "dns"
+                    RotationAnimation on rotation {
+                        running: JupiterStatus.loading
+                        loops: Animation.Infinite
+                        from: 0
+                        to: -360
+                        duration: 1000
+                        onRunningChanged: if (!running) icon.rotation = 0
+                    }
                     iconSize: Appearance.font.pixelSize.normal
                     color: Appearance.m3colors.m3onSecondaryContainer
                 }
@@ -195,10 +205,10 @@ MouseArea {
                 Item { Layout.fillWidth: true }
                 Row {
                     spacing: 3
-                    MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: JupiterStatus.publicOk ? "update" : "cloud_off"; iconSize: Appearance.font.pixelSize.small; color: Appearance.colors.colSubtext }
+                    MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: JupiterStatus.loading ? "sync" : JupiterStatus.publicOk ? "update" : "cloud_off"; iconSize: Appearance.font.pixelSize.small; color: Appearance.colors.colSubtext }
                     StyledText {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: JupiterStatus.updated > 0 ? `${JupiterStatus.minutesAgo(JupiterStatus.updated)}m` : "–"
+                        text: JupiterStatus.loading ? "refreshing" : JupiterStatus.updated > 0 ? `${JupiterStatus.minutesAgo(JupiterStatus.updated)}m` : "–"
                         font.pixelSize: Appearance.font.pixelSize.smaller
                         color: Appearance.colors.colSubtext
                     }

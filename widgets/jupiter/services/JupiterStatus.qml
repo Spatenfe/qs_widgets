@@ -37,9 +37,15 @@ Singleton {
     }
 
     property bool forcePublic: false
+    readonly property bool loading: collector.running
+    property bool refreshAgain: false // clicked while a run was going: run once more after it
 
     function refresh() {
         forcePublic = true;
+        if (collector.running) {
+            refreshAgain = true;
+            return;
+        }
         getData();
     }
 
@@ -57,6 +63,12 @@ Singleton {
 
     Process {
         id: collector
+        onRunningChanged: {
+            if (!running && root.refreshAgain) {
+                root.refreshAgain = false;
+                Qt.callLater(root.getData);
+            }
+        }
         stdout: StdioCollector {
             onStreamFinished: {
                 try {

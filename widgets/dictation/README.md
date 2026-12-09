@@ -57,6 +57,7 @@ instance.
 | `hypr/scripts/dictate.py`, `dictate.sh` | daemon (Whisper, recording, typing) and its launcher |
 | `hypr/scripts/ask.py` | the assistant: Claude CLI, voice (Kokoro / Piper), drawing, typing, windows |
 | `hypr/scripts/screen_mcp.py` | the `look_at_screen` tool for Claude |
+| `hypr/scripts/attachments.py` | checks and describes files attached to Slack messages (refuses keys and private folders) |
 | `hypr/scripts/ask_backup.py` | backs up files before Claude edits them |
 | `hypr/scripts/make_sounds.py` | generates the "done" chimes |
 | `hypr/scripts/dictate-setup.sh` | one-time setup |
