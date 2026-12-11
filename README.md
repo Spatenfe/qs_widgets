@@ -10,7 +10,7 @@ config (end-4's dots-hyprland, Hyprland). Every widget lives in its own folder u
 | [jupiter](widgets/jupiter) | JUPITER supercomputer (JSC) status: maintenance, free nodes, your Slurm jobs | a JUPITER account for node data |
 | [claude-usage](widgets/claude-usage) | Remaining Claude plan usage (5-hour and weekly limits) | Claude Code, logged in |
 | [claude-sessions](widgets/claude-sessions) | Status light for running Claude Code sessions; click to jump to the one that needs you | Claude Code |
-| [dictation](widgets/dictation) | Push-to-talk Whisper dictation with live transcript, plus a spoken Claude assistant | Lua Hyprland config, GPU recommended |
+| [dictation](widgets/dictation) | Push-to-talk Whisper dictation with live transcript, a spoken Claude assistant and an auto Slack status chip | Lua Hyprland config, GPU recommended |
 | [whip](widgets/whip) | Whip crack on double click (and it hurries Claude Code along); toggle in the bar | Lua Hyprland config |
 
 ## Install

@@ -176,7 +176,9 @@ LazyLoader {
                     Tip { say: "Click otherwise"; does: "Loads / unloads the speech model" }
                     Tip { say: "Middle click"; does: "Claude tab (history, typed questions)" }
                     Tip { say: "Right click"; does: "This overview" }
+                    Tip { say: "Status chip (auto Slack status)"; does: "Click: accept a proposal, else auto on / off; right click: dismiss" }
                     Tip { say: "Red key icon"; does: "Claude logged out; click to log in" }
+                    Tip { say: "Grey “Tip: …” in the pill"; does: "Hint about a feature you haven't used; click for this overview" }
                 }
 
                 Rectangle {  // column divider
@@ -215,7 +217,12 @@ LazyLoader {
                     Tip { accent: root.orange; say: "“How much disk space is free?”"; does: "Runs commands; no sudo, deletes to trash" }
                     Tip { accent: root.orange; say: "Off limits"; does: "~/.ssh, keyrings, passwords, browser profiles" }
                     Tip { accent: root.orange; say: "“How is my Jupiter job doing?”"; does: "Reads your jobs and logs (open ssh jupiter)" }
+                    Tip { accent: root.orange; say: "“What's in my project folder on Jupiter?”"; does: "Runs read-only commands there (ls, grep, tail…)" }
+                    Tip { accent: root.orange; say: "“Cancel my eval job on Jupiter”"; does: "Shows the command; “yes” / Ctrl+Shift+A runs it" }
                     Tip { accent: root.orange; say: "“Tell me when job 123 finishes”"; does: "Notification + spoken note; reads the log if it failed" }
+                    Tip { accent: root.orange; say: "“Remind me in 20 minutes to stretch”"; does: "Spoken + notification then; “what timers do I have?”" }
+                    Tip { accent: root.orange; say: "“At 3 tell Simon on Slack I'm leaving”"; does: "Read back, set after “yes”; sent then" }
+                    Tip { accent: root.orange; say: "“When train_v3 finishes, check the loss and tell me”"; does: "Checks then, read-only; answer starts “Timer:”" }
                 }
 
                 Rectangle {  // column divider
@@ -234,10 +241,11 @@ LazyLoader {
                     Section { icon: "chat"; title: "Messages"; keys: "Slack · Discord"; accent: root.orange }
                     Tip { accent: root.orange; say: "“Tell Anna on Slack I'm late”"; does: "Sent in the background, as you" }
                     Tip { accent: root.orange; say: "“Message Max on Discord: …”"; does: "Discord comes up for ~2 s to type it" }
-                    Tip { accent: root.orange; say: "Orange text in the pill"; does: "Waiting: “send” / “yes”, or “cancel”" }
+                    Tip { accent: root.orange; say: "Orange text in the pill"; does: "Waiting: “send” / “yes” / Ctrl+Shift+A, or “cancel”" }
                     Tip { accent: root.orange; say: "“Yes, send her that”"; does: "Longer replies work too; “make it shorter” edits" }
                     Tip { accent: root.orange; say: "“Send her ~/notes.pdf”, “… this PDF”"; does: "Attaches files (Slack); always asks first" }
                     Tip { accent: root.orange; say: "“What did Anna write on Slack?”"; does: "Reads the chat" }
+                    Tip { accent: root.orange; say: "“Set my status to lunch for an hour”"; does: "Slack status, clears itself" }
 
                     Divider {}
 

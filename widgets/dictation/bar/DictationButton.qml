@@ -24,7 +24,7 @@ BarGroup {
     property string target: ""  // front | back | "" (wherever the cursor is)
     property string mode: "type"  // type | ask
     property string auth: ""  // "" or e.g. "Claude logged out · run: claude auth login"
-    property string pending: ""  // "" or "To Anna (Slack): …": a chat message waiting for "send"
+    property string pending: ""  // "" or "To Anna (Slack): … · say “yes”": an item waiting for yes (the daemon adds the prompt)
     property var notes: ({})  // notes recorder (Ctrl+Alt+D): {recording: {started} | null, popup: {state, title, …}}
     readonly property bool notesRecording: !!notes.recording
     readonly property var notesPopup: notes.popup ?? ({})
@@ -44,6 +44,8 @@ BarGroup {
     readonly property bool active: listening || transcribing || awaiting || thinking || speaking
     readonly property bool dimmed: dictState === "offline" || dictState === "loading" || dictState === "unloaded"
     readonly property color green: "#6fdc8c"
+    property int previewMaxWidth: 420  // the live text's cap; the bar sets a large one where the pill can fill the room
+    property bool useCritter: true  // test: the little pixel creature (DictationCritter.qml) instead of the symbol
     readonly property string runDir: Quickshell.env("XDG_RUNTIME_DIR")
 
     property FileView stateFile: FileView {
@@ -102,6 +104,58 @@ BarGroup {
         }
         onRunningChanged: if (!running) root.notesElapsed = ""
     }
+    property var timers: ({})  // {next: {label, at} | null}: the soonest voice timer
+    property real timerLeft: -1  // seconds until it fires; -1 = none / already due
+    readonly property bool timerShown: timerLeft > 0 && timerLeft <= 3599  // ceil() < 3600: never "60:00"
+    // re-reads the countdown and re-arms the one-shot clock: coarse wake-up (1 h before) while far away,
+    // 1 s ticks only while the chip is visible, nothing once it is due or when there is no timer
+    function timerRefresh() {
+        const at = timers && timers.next ? Number(timers.next.at) : NaN
+        const left = at - Date.now() / 1000
+        if (!(left > 0)) { timerLeft = -1; timerClock.stop(); return }
+        timerLeft = left
+        timerClock.interval = left > 3599 ? Math.min((left - 3599) * 1000 + 50, 2000000000) : 1000
+        timerClock.restart()
+    }
+    property FileView timersFile: FileView {
+        path: root.runDir + "/dictate.timers"
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            try { root.timers = JSON.parse(text()) || ({}) } catch (e) { root.timers = ({}) }
+            root.timerRefresh()
+        }
+        onLoadFailed: { root.timers = ({}); root.timerRefresh() }
+    }
+    property Timer timerClock: Timer {
+        repeat: false
+        onTriggered: root.timerRefresh()
+    }
+    // a tip about an advanced feature ({text, t} in dictate.tip): shown for 10 s while idle. The pill hides
+    // it by itself once t is older than that, whether or not the daemon has cleared the file.
+    property var tip: ({})
+    property real tipNow: Date.now() / 1000
+    readonly property bool tipShown: !active && !!tip.text && tipNow - Number(tip.t) >= 0 && tipNow - Number(tip.t) < 10
+    function tipRefresh() {
+        tipNow = Date.now() / 1000
+        const left = tip.text ? Number(tip.t) + 10 - tipNow : -1
+        if (left > 0) { tipClock.interval = left * 1000 + 50; tipClock.restart() } else tipClock.stop()
+    }
+    property FileView tipFile: FileView {
+        path: root.runDir + "/dictate.tip"
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            try { root.tip = JSON.parse(text()) || ({}) } catch (e) { root.tip = ({}) }
+            root.tipRefresh()
+            if (root.tipShown) critter.hop()
+        }
+        onLoadFailed: { root.tip = ({}); root.tipRefresh() }
+    }
+    property Timer tipClock: Timer {
+        repeat: false
+        onTriggered: root.tipRefresh()
+    }
     property FileView authFile: FileView {
         path: root.runDir + "/dictate.auth"
         watchChanges: true
@@ -114,7 +168,7 @@ BarGroup {
         interval: 2000
         repeat: true
         running: root.dictState === "offline" || root.dictState === "loading"
-        onTriggered: { root.stateFile.reload(); root.previewFile.reload(); root.targetFile.reload(); root.modeFile.reload(); root.authFile.reload(); root.pendingFile.reload(); root.notesFile.reload() }
+        onTriggered: { root.stateFile.reload(); root.previewFile.reload(); root.targetFile.reload(); root.modeFile.reload(); root.authFile.reload(); root.pendingFile.reload(); root.notesFile.reload(); root.timersFile.reload(); root.tipFile.reload() }
     }
 
     // Width: natural size up to 420 px, but BarContent lets this pill shrink to the space
@@ -122,8 +176,8 @@ BarGroup {
     MouseArea {
         id: pillArea
         Layout.fillWidth: true
-        Layout.minimumWidth: icon.implicitWidth + (targetChip.visible ? targetChip.implicitWidth + 6 : 0)
-                             + (notesChip.visible ? notesChip.implicitWidth + 6 : 0) + 12
+        Layout.minimumWidth: (root.useCritter ? critter.implicitWidth : icon.implicitWidth) + (targetChip.visible ? targetChip.implicitWidth + 6 : 0)
+                             + (notesChip.visible ? notesChip.implicitWidth + 6 : 0) + (timerChip.visible ? timerChip.implicitWidth + 6 : 0) + 12
         Layout.maximumWidth: implicitWidth
         implicitWidth: row.implicitWidth + 12
         implicitHeight: row.implicitHeight
@@ -156,6 +210,10 @@ BarGroup {
                 helpPopup.open = !helpPopup.open
                 return
             }
+            if (root.tipShown && mouse.button === Qt.LeftButton) {  // click on a tip: the overview with all of them
+                helpPopup.open = true
+                return
+            }
             helpPopup.open = false
             const dictate = Quickshell.env("HOME") + "/.config/hypr/custom/scripts/dictate.sh"
             if (answerPopup.open) {  // second click: close the full answer
@@ -185,8 +243,31 @@ BarGroup {
             anchors.rightMargin: 6
             spacing: 6
 
+            DictationCritter {
+                id: critter
+                visible: root.useCritter
+                Layout.alignment: Qt.AlignVCenter
+                mood: root.dictState === "loading" ? "waking"
+                    : root.dimmed ? "asleep"
+                    : root.speaking ? "speaking"
+                    : root.looking ? "looking"
+                    : root.thinking ? "thinking"
+                    : root.transcribing ? "transcribing"
+                    : (root.listening || root.awaiting) ? "listening"
+                    : root.pending !== "" ? "waiting"
+                    : root.auth !== "" ? "sad"
+                    : "idle"
+                // Claude orange; green while dictating, red when logged out
+                color: root.active && !root.asking ? root.green
+                    : (root.auth !== "" && !root.active) ? root.red
+                    : "#d97757"
+                opacity: root.dimmed ? 0.5 : 1
+                Behavior on color { ColorAnimation { duration: 150 } }
+            }
+
             MaterialSymbol {
                 id: icon
+                visible: !root.useCritter
                 Layout.alignment: Qt.AlignVCenter
                 fill: root.active ? 1 : 0
                 text: root.looking ? "screenshot_monitor"
@@ -246,6 +327,29 @@ BarGroup {
                 }
             }
 
+            // soonest voice timer: "⏱ mm:ss" countdown (hidden once it reaches 0)
+            Rectangle {
+                id: timerChip
+                Layout.alignment: Qt.AlignVCenter
+                visible: root.timerShown
+                implicitWidth: timerText.implicitWidth + 10
+                implicitHeight: timerText.implicitHeight + 2
+                radius: height / 2
+                color: Qt.rgba(1, 1, 1, 0.08)
+                StyledText {
+                    id: timerText
+                    anchors.centerIn: parent
+                    readonly property int s: Math.max(0, Math.ceil(root.timerLeft))
+                    text: "⏱ " + String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0")
+                    font.pixelSize: Appearance.font.pixelSize.smaller
+                    font.weight: Font.DemiBold
+                    font.features: { "tnum": 1 }
+                    color: Appearance.colors.colSubtext
+                }
+                HoverHandler { id: timerHover }
+                StyledToolTip { extraVisibleCondition: timerHover.hovered; text: root.timers.next?.label ?? "" }
+            }
+
             // where the words go: "⇤ front" (start of the field) or "back ⇥" (end of the field)
             Rectangle {
                 id: targetChip
@@ -284,7 +388,8 @@ BarGroup {
             Item {
                 id: previewBox
                 Layout.alignment: Qt.AlignVCenter
-                readonly property string shown: !root.active && root.pending !== "" ? root.pending.replace(/\s+/g, " ") + " · say “send”"
+                readonly property string shown: root.tipShown && root.pending === "" && root.auth === "" ? "Tip: " + root.tip.text
+                                              : !root.active && root.pending !== "" ? root.pending.replace(/\s+/g, " ")
                                               : !root.active && root.auth !== "" ? root.auth.split(" · ")[0]
                                               : root.thinking && root.preview === "" ? "Thinking…"
                                               : root.awaiting ? "say “enter” to send"
@@ -296,7 +401,7 @@ BarGroup {
                 readonly property real charsPerSecond: 25  // the voice speaks ~25 characters per second (measured)
                 property string page: ""   // the words on screen while paging
                 property int pageStart: 0  // where they start in `shown`
-                visible: (root.active || root.auth !== "" || root.pending !== "") && shown !== ""
+                visible: (root.active || root.auth !== "" || root.pending !== "" || root.tipShown) && shown !== ""
                 clip: true
                 // While dictating / answering the pill takes its full width right away, so it doesn't
                 // grow word by word; otherwise (logged-out note) it fits the text.
@@ -304,7 +409,7 @@ BarGroup {
                 implicitHeight: previewText.implicitHeight
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                Layout.maximumWidth: 420
+                Layout.maximumWidth: root.previewMaxWidth
 
                 TextMetrics { id: fullMetrics; font: previewText.font; text: previewBox.shown }
                 TextMetrics { id: fitMetrics; font: previewText.font }
@@ -358,7 +463,8 @@ BarGroup {
                     anchors.verticalCenter: parent.verticalCenter
                     width: previewBox.width
                     text: previewBox.paging && previewBox.page !== "" ? previewBox.page : previewBox.shown
-                    color: root.active ? root.accent : root.pending !== "" ? root.orange : root.red
+                    color: root.active ? root.accent : root.pending !== "" ? root.orange
+                           : root.auth === "" && root.tipShown ? Appearance.colors.colSubtext : root.red
                     opacity: root.thinking ? 0.6 : root.preview !== "" && !root.awaiting ? 1 : 0.6
                     font.pixelSize: Appearance.font.pixelSize.small
                     font.italic: root.listening  // live preview; upright = final text

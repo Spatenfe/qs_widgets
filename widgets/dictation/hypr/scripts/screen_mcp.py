@@ -63,6 +63,46 @@ JOBS_TOOL = {
 }
 
 
+RUN_TOOL = {
+    "name": "jupiter_run",
+    "description": ("Run a shell command on the JUPITER supercomputer in the user's home folder, through their "
+                    "open SSH session: searching and reading files, outputs and logs, disk use, git status, "
+                    "Slurm queries, any inspection. Read-only commands run and you get their output (the last "
+                    "200 lines). Anything that could change something (submit, cancel, write, delete, ;, &&, "
+                    ">, $VAR) is not run: you get instructions to ask the user instead. Use ~ (not $HOME) and "
+                    "quote wildcards: find ~/proj -name '*.py'. `cd DIR && cmd` is fine."),
+    "inputSchema": {"type": "object", "properties": {
+        "command": {"type": "string", "description": "one shell command line, e.g. ls ~/proj or grep -rn loss ~/proj/logs | tail -n 20"},
+        "why": {"type": "string", "description": "what you want to find out, a few words"}},
+        "required": ["command"]},
+}
+
+
+TIMERS_TOOL = {
+    "name": "timers",
+    "description": ("The user's timers (reminders, checks and timed actions), read-only: one line per timer, "
+                    "\"ID · when · label\", soonest first. Use it to answer \"what timers do I have\" and to find "
+                    "the id before cancelling one with <untimer id=\"ID\"/>."),
+    "inputSchema": {"type": "object", "properties": {}},
+}
+
+
+def timers_list():
+    try:
+        import timers
+        return timers.timers_text()
+    except Exception as e:
+        return f"Timers failed: {e}"
+
+
+def jupiter_run(args):
+    try:
+        import jupiter_jobs as jj
+        return jj.jupiter_run_text(args)
+    except Exception as e:
+        return f"Jupiter failed: {e}"
+
+
 def jupiter_jobs(args):
     try:
         import jupiter_jobs as jj
@@ -113,10 +153,14 @@ for line in sys.stdin:
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "screen", "version": "1"}})
     elif method == "tools/list":
-        reply(id_, {"tools": [TOOL, READ_TOOL, SLACK_TOOL, JOBS_TOOL]})
+        reply(id_, {"tools": [TOOL, READ_TOOL, SLACK_TOOL, JOBS_TOOL, RUN_TOOL, TIMERS_TOOL]})
     elif method == "tools/call":
         params = msg.get("params", {})
-        if params.get("name") == "jupiter_jobs":
+        if params.get("name") == "timers":
+            reply(id_, {"content": [{"type": "text", "text": timers_list()}]})
+        elif params.get("name") == "jupiter_run":
+            reply(id_, {"content": [{"type": "text", "text": jupiter_run(params.get("arguments") or {})}]})
+        elif params.get("name") == "jupiter_jobs":
             reply(id_, {"content": [{"type": "text", "text": jupiter_jobs(params.get("arguments") or {})}]})
         elif params.get("name") == "read_slack":
             reply(id_, {"content": [{"type": "text", "text": read_slack(str((params.get("arguments") or {}).get("name", "")))}]})
